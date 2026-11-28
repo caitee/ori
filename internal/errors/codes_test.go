@@ -8,7 +8,6 @@ func TestCodeConstantsCoverExpectedGroups(t *testing.T) {
 		"tool":     CodeToolExecutionTimeout,
 		"runtime":  CodeRuntimeContextOverflow,
 		"config":   CodeConfigInvalid,
-		"plugin":   CodePluginLoadFailed,
 	}
 
 	for name, code := range cases {

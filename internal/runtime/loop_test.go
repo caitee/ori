@@ -2,12 +2,15 @@ package runtime
 
 import (
 	"context"
-	"fmt"
+	stderrors "errors"
+	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	orierrors "ori/internal/errors"
 	"ori/internal/llm"
 	"ori/internal/tool"
 )
@@ -234,9 +237,14 @@ func TestAgentPromptPlainText(t *testing.T) {
 	if msgs[1].AgentRole() != string(llm.RoleAssistant) {
 		t.Fatalf("msg[1] role = %s", msgs[1].AgentRole())
 	}
+	final, _ := Unwrap(msgs[1])
+	assistant, ok := final.(llm.AssistantMessage)
+	if !ok || !reflect.DeepEqual(assistant.Content, []llm.Content{llm.TextContent{Text: "hello there"}}) {
+		t.Fatalf("final assistant message = %#v", final)
+	}
 }
 
-func TestAgentSingleToolCall(t *testing.T) {
+func TestIntegrationToolCallRoundtrip(t *testing.T) {
 	ft := &fakeTool{
 		name:   "echo",
 		params: map[string]any{"type": "object"},
@@ -244,16 +252,20 @@ func TestAgentSingleToolCall(t *testing.T) {
 	}
 
 	fs := &fakeStream{}
-	fs.add(assistantToolUse(llm.ToolCallContent{
-		ID: "tc-1", Name: "echo", Arguments: map[string]any{"x": 1},
-	})...)
+	call := llm.ToolCallContent{ID: "tc-1", Name: "echo", Arguments: map[string]any{"text": "hello"}}
+	fs.add(assistantToolUse(call)...)
 	fs.add(assistantDone("done")...)
 
 	sink, events := collectorSink()
 
+	stream := fs.streamFn()
+	var requests []llm.Context
 	a := newAgent(t, Options{
-		StreamFn: fs.streamFn(),
-		Tools:    []tool.AgentTool{ft},
+		StreamFn: func(ctx context.Context, model llm.Model, history llm.Context, opts llm.StreamOptions) llm.EventStream {
+			requests = append(requests, history)
+			return stream(ctx, model, history, opts)
+		},
+		Tools: []tool.AgentTool{ft},
 	})
 	a.Subscribe(sink)
 
@@ -264,6 +276,9 @@ func TestAgentSingleToolCall(t *testing.T) {
 	if atomic.LoadInt32(&ft.calls) != 1 {
 		t.Fatalf("tool call count = %d", ft.calls)
 	}
+	if !reflect.DeepEqual(ft.captured, []map[string]any{call.Arguments}) {
+		t.Fatalf("tool received arguments %#v", ft.captured)
+	}
 
 	got := events()
 	if countKind(got, EventToolExecutionStart) != 1 || countKind(got, EventToolExecutionEnd) != 1 {
@@ -271,6 +286,22 @@ func TestAgentSingleToolCall(t *testing.T) {
 	}
 	if countKind(got, EventTurnEnd) != 2 {
 		t.Fatalf("turn_end count = %d; want 2", countKind(got, EventTurnEnd))
+	}
+	if len(requests) != 2 || len(requests[1].Messages) != 3 {
+		t.Fatalf("unexpected model requests: %+v", requests)
+	}
+	result, ok := requests[1].Messages[2].(llm.ToolResultMessage)
+	if !ok || result.ToolCallID != call.ID || result.ToolName != call.Name || result.IsError || !reflect.DeepEqual(result.Content, ft.result.Content) {
+		t.Fatalf("second request tool result = %#v", requests[1].Messages[2])
+	}
+	transcript := a.State().Messages()
+	if len(transcript) != 4 {
+		t.Fatalf("transcript has %d messages, want 4", len(transcript))
+	}
+	final, _ := Unwrap(transcript[3])
+	assistant, ok := final.(llm.AssistantMessage)
+	if !ok || assistant.StopReason != llm.StopReasonStop || !reflect.DeepEqual(assistant.Content, []llm.Content{llm.TextContent{Text: "done"}}) {
+		t.Fatalf("final assistant message = %#v", final)
 	}
 }
 
@@ -569,5 +600,168 @@ func TestAgentEndCarriesNewMessages(t *testing.T) {
 	}
 }
 
-// dummy writer to silence goimports warnings if fmt is unused in some paths.
-var _ = fmt.Sprintf
+func TestSystemPromptOnEveryModelCall(t *testing.T) {
+	fs := &fakeStream{}
+	fs.add(assistantToolUse(llm.ToolCallContent{ID: "1", Name: "echo"})...)
+	fs.add(assistantDone("done")...)
+	var prompts []string
+	stream := fs.streamFn()
+	a := newAgent(t, Options{SystemPrompt: "first", StreamFn: func(ctx context.Context, m llm.Model, c llm.Context, opts llm.StreamOptions) llm.EventStream {
+		prompts = append(prompts, c.SystemPrompt)
+		return stream(ctx, m, c, opts)
+	}})
+	a.Subscribe(func(e Event) {
+		if e.Kind == EventTurnEnd {
+			a.State().SetSystemPrompt("second")
+		}
+	})
+	if err := a.Prompt(context.Background(), "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(prompts, []string{"first", "second"}) {
+		t.Fatalf("system prompts = %q", prompts)
+	}
+}
+
+func TestStreamFailurePreservesOneTerminalMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+		events []llm.StreamEvent
+	}{
+		{name: "closed stream"},
+		{name: "provider error", events: []llm.StreamEvent{{Kind: llm.StreamEventError, Partial: &llm.AssistantMessage{}, Message: &llm.AssistantMessage{StopReason: llm.StopReasonError, ErrorMessage: "provider failed"}}}},
+		{name: "abort", cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			partial := llm.AssistantMessage{Content: []llm.Content{llm.TextContent{Text: "partial"}}}
+			stream := func(context.Context, llm.Model, llm.Context, llm.StreamOptions) llm.EventStream {
+				ch := make(chan llm.StreamEvent, 2)
+				ch <- llm.StreamEvent{Kind: llm.StreamEventTextDelta, Partial: &partial}
+				for _, ev := range tc.events {
+					ch <- ev
+				}
+				if !tc.cancel {
+					close(ch)
+				}
+				return ch
+			}
+			a := newAgent(t, Options{StreamFn: stream})
+			var end []AgentMessage
+			a.Subscribe(func(e Event) {
+				if tc.cancel && e.Kind == EventMessageUpdate {
+					a.Abort()
+				}
+				if data, ok := e.AgentEnd(); ok {
+					end = data.Messages
+				}
+			})
+			err := a.Prompt(context.Background(), "go")
+			if err == nil || a.Snapshot().ErrorMessage == "" {
+				t.Fatalf("missing failure: %v", err)
+			}
+			if len(end) != 2 || !reflect.DeepEqual(end, a.State().Messages()) {
+				t.Fatalf("event and state disagree: %v / %v", end, a.State().Messages())
+			}
+			m, _ := Unwrap(end[1])
+			got := m.(llm.AssistantMessage)
+			want := llm.StopReasonError
+			if tc.cancel {
+				want = llm.StopReasonAborted
+			}
+			if got.StopReason != want || got.ErrorMessage == "" || !reflect.DeepEqual(got.Content, partial.Content) {
+				t.Fatalf("terminal message: %+v", got)
+			}
+		})
+	}
+}
+
+func TestToolSchemaBeforeHookAndExecution(t *testing.T) {
+	ft := &fakeTool{name: "count", params: map[string]any{"type": "object", "properties": map[string]any{"count": map[string]any{"type": "integer"}}, "required": []any{"count"}}}
+	fs := &fakeStream{}
+	fs.add(assistantToolUse(llm.ToolCallContent{ID: "bad", Name: "count"}, llm.ToolCallContent{ID: "good", Name: "count", Arguments: map[string]any{"count": "7"}})...)
+	fs.add(assistantDone("done")...)
+	var hooks []string
+	a := newAgent(t, Options{StreamFn: fs.streamFn(), Tools: []tool.AgentTool{ft}, BeforeToolCall: func(ctx context.Context, c BeforeToolCallContext) (*BeforeToolCallResult, error) {
+		hooks = append(hooks, c.ToolCall.ID)
+		if c.Args["count"] != 7 {
+			t.Errorf("hook args = %v", c.Args)
+		}
+		return nil, nil
+	}})
+	if err := a.Prompt(context.Background(), "go"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(hooks, []string{"good"}) || ft.calls != 1 || ft.captured[0]["count"] != 7 {
+		t.Fatalf("hooks=%v executions=%v", hooks, ft.captured)
+	}
+	msg, _ := Unwrap(a.State().Messages()[2])
+	if r := msg.(llm.ToolResultMessage); !r.IsError || r.ToolCallID != "bad" {
+		t.Fatalf("invalid call result = %+v", r)
+	}
+}
+
+func TestSteeringPrecedesFollowUpAfterText(t *testing.T) {
+	fs := &fakeStream{}
+	for _, s := range []string{"first", "second", "third"} {
+		fs.add(assistantDone(s)...)
+	}
+	a := newAgent(t, Options{StreamFn: fs.streamFn()})
+	a.FollowUp(WrapLLM(llm.UserMessage{Content: []llm.Content{llm.TextContent{Text: "follow-up"}}}))
+	var once sync.Once
+	a.Subscribe(func(e Event) {
+		if e.Kind == EventMessageUpdate {
+			once.Do(func() { a.Steer(WrapLLM(llm.UserMessage{Content: []llm.Content{llm.TextContent{Text: "steer"}}})) })
+		}
+	})
+	if err := a.Prompt(context.Background(), "go"); err != nil {
+		t.Fatal(err)
+	}
+	msgs := a.State().Messages()
+	if len(msgs) != 6 || a.HasQueued() {
+		t.Fatalf("messages=%v queued=%t", msgs, a.HasQueued())
+	}
+	for i, want := range []string{"go", "steer", "follow-up"} {
+		m, _ := Unwrap(msgs[2*i])
+		if got := m.(llm.UserMessage).Content[0].(llm.TextContent).Text; got != want {
+			t.Fatalf("user message %d = %q", i, got)
+		}
+	}
+}
+
+func TestMaxToolIterationsCountsBatches(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		limit     int
+		terminate bool
+		wantLimit bool
+		wantCalls int32
+	}{
+		{"limited", 1, false, true, 1},
+		{"explicit stop at limit", 1, true, false, 1},
+		{"unlimited", 0, false, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := &fakeStream{}
+			fs.add(assistantToolUse(llm.ToolCallContent{ID: "a", Name: "t"}, llm.ToolCallContent{ID: "b", Name: "t"})...)
+			fs.add(assistantDone("done")...)
+			ft := &fakeTool{name: "t", result: &tool.Result{Terminate: tc.terminate}}
+			a := newAgent(t, Options{StreamFn: fs.streamFn(), Tools: []tool.AgentTool{ft}, MaxToolIterations: tc.limit})
+			if tc.wantLimit {
+				a.FollowUp(WrapLLM(llm.UserMessage{}))
+			}
+			err := a.Prompt(context.Background(), "test")
+			if tc.wantLimit {
+				var limitErr *orierrors.Error
+				if !stderrors.As(err, &limitErr) || limitErr.Code != orierrors.CodeRuntimeToolIterationLimit || !a.HasQueued() {
+					t.Fatalf("limit error=%v, queued=%t", err, a.HasQueued())
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if ft.calls != 2 || fs.calls != tc.wantCalls {
+				t.Fatalf("tool calls=%d model calls=%d", ft.calls, fs.calls)
+			}
+		})
+	}
+}

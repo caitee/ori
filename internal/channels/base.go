@@ -12,6 +12,6 @@ type Channel interface {
 	DisplayName() string
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error
-	Send(msg bus.OutboundMessage) error
+	Send(ctx context.Context, msg bus.OutboundMessage) error
 	IsRunning() bool
 }

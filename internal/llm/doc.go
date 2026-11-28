@@ -6,8 +6,8 @@
 //   - Message    — user / assistant / toolResult variants with content blocks
 //   - StreamEvent — a unified stream-event union emitted by every provider
 //   - StreamFn   — entry point: (ctx, model, Context, Options) -> EventStream
-//   - Registry   — dynamic registration / unregistration of providers by api name
+//   - Registry   — dynamic registration / unregistration of providers by connection name
 //
-// Concrete providers live in internal/llm/providers and adapt their native
+// Concrete providers live in internal/llm/protocol and adapt their native
 // streaming APIs into the common StreamEvent sequence.
 package llm

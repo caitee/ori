@@ -4,8 +4,8 @@ A lightweight personal AI assistant framework rewritten in Go, inspired by the o
 
 ## Features
 
-- **Multi-Channel Support**: Telegram, Discord, Slack, WhatsApp, Feishu, DingTalk, QQ, Email, Matrix, WeCom, MoChat
-- **Multiple LLM Providers**: OpenAI, Azure OpenAI, Anthropic Claude, OpenRouter
+- **Message delivery**: The CLI uses a local output queue. Telegram and Discord support outbound messages. The other channel adapters are scaffolding.
+- **Multiple LLM Providers**: OpenAI, OpenRouter, Anthropic and named gateway connections
 - **Tool System**: Extensible tool registry with built-in tools (shell, filesystem, web, message, cron, spawn, MCP)
 - **Session Management**: JSONL-based persistent session storage
 - **Cron Scheduling**: Schedule tasks with at/every/cron expressions
@@ -22,17 +22,14 @@ ori-go/
 │   └── gateway/         # Gateway server (channels + health)
 ├── internal/
 │   ├── runtime/         # Agent + loop + events + hooks (pi-mono core)
-│   ├── llm/             # Streaming provider abstraction + registry
-│   ├── tool/            # AgentTool interface + schema + registry + legacy adapter
-│   ├── memory/          # MEMORY.md / HISTORY.md two-layer store
+│   ├── llm/             # Streaming provider abstraction, registry and protocol clients
+│   ├── tool/            # AgentTool interface + schema + registry
 │   ├── app/             # Dispatcher, subagents, event translation
-│   ├── bus/             # Inbound/outbound message bus + legacy AgentEvent
+│   ├── bus/             # Inbound/outbound message bus
 │   ├── channels/        # Telegram/Discord/Slack/... adapters
-│   ├── providers/       # Legacy provider impls (bridged into internal/llm)
-│   ├── tools/           # Legacy tool impls (adapted into internal/tool)
+│   ├── tools/           # Stock AgentTool implementations
 │   ├── session/         # JSONL session store
 │   ├── cron/            # Cron service (injects via Dispatcher)
-│   ├── plugin/          # Plugin registration
 │   ├── skills/          # Always-on skill prompts
 │   └── config/          # Configuration loading
 └── Makefile             # build / test / lint
@@ -54,35 +51,136 @@ make build
 
 ### Configuration
 
-Run onboard to create the default config:
+Open the configuration wizard in a terminal:
 
 ```bash
 ./ori onboard
 ```
 
-Or manually create `~/.ori/config.json`:
+Under **LLM Provider**, choose **New custom connection**, select Chat Completions,
+Responses or Anthropic Messages, then enter the versioned API base URL, API key
+(optional for local endpoints) and model ID. Choose **Save and Exit** to use it
+with `ori agent`. OpenAI, OpenRouter and Anthropic are also available as presets.
+
+The wizard can edit JSON or YAML configuration files. Changing a custom endpoint
+clears its saved key, Responses storage and hosted tools. Re-enter the key for the
+new endpoint. When changing a key on the same gateway, select **Same account**
+to keep existing storage, hosted tools and protocol settings for a key rotation.
+**Different account** clears them. Sessions keep portable conversation history
+across key changes and start fresh provider-side reasoning and continuations.
+Per-request headers can also select a tenant. When they change the effective
+headers, Ori starts fresh replay state and omits connection-scoped hosted tools
+and storage for that request.
+To remove a preset's saved key, clear its key field and save. If `auto` selects
+another connection as a result, Ori clears the previous model and protocol override.
+
+Without a terminal, `ori onboard` creates the default config. Use
+`ori onboard --wizard=false` for the same behavior in a terminal.
+
+Ori keeps personal settings in `~/.ori/config.json` and personal MCP server
+definitions in `~/.ori/mcp.json`. The CLI and gateway both default to
+`~/.ori/workspace` for skills, sessions and cron data. Set `agents.workspace`
+or pass `ori agent --workspace DIR` or `ori gateway --workspace DIR` to use a
+project directory. If you previously ran the gateway from a project and kept
+sessions there, set its workspace to that directory to continue using them.
+
+The file tools resolve relative paths from the workspace and default to that directory.
+To grant access to specific directories, set `tools.workspace.allowed_dirs` to the
+complete list of allowed roots. Each directory must exist at startup. Relative
+entries are resolved from the workspace. Use `"."` to include the workspace itself.
+File tools follow relative symbolic links that stay within the selected root.
+
+For a built-in provider, set `agents.provider` to `openai`, `openrouter` or
+`anthropic`. Put credentials in
+`providers.<name>.api_key`. OpenAI, OpenRouter and Anthropic also accept
+`OPENAI_API_KEY`, `OPENROUTER_API_KEY` and `ANTHROPIC_API_KEY` respectively.
+Set `api_base` to override the endpoint or `agents.model` to override the
+provider's default model.
+
+If your configuration used the former Azure OpenAI or MiniMax preset, choose
+one of the three built-in providers or configure a named connection to an
+endpoint that supports one of the protocols below. Update `agents.provider`
+and `agents.model` for the connection you choose.
+
+To use a gateway, configure a named connection in `~/.ori/config.json`. This
+example uses a local Magpie instance. Set the model to an ID returned by its
+`GET /v1/models` endpoint and supply the key for your instance.
 
 ```json
 {
-  "Agents": {
-    "Model": "claude-opus-4-5",
-    "Provider": "auto",
-    "MaxTokens": 8192,
-    "ContextWindowTokens": 65536,
-    "Temperature": 0.1,
-    "MaxToolIterations": 40
+  "agents": {
+    "provider": "magpie",
+    "model": "codex/gpt-6.2-sol"
   },
-  "Providers": {
-    "OpenAI": {
-      "api_key": "your-api-key"
+  "providers": {
+    "connections": {
+      "magpie": {
+        "api": "responses",
+        "api_base": "http://127.0.0.1:3425/v1",
+        "api_key": "your-gateway-key"
+      }
     }
-  },
-  "Gateway": {
-    "Host": "0.0.0.0",
-    "Port": 18790
   }
 }
 ```
+
+| Connection protocol | Path appended to `api_base` |
+| --- | --- |
+| `chat` (OpenAI Chat Completions) | `/chat/completions` |
+| `responses` (OpenAI Responses) | `/responses` |
+| `anthropic` (Anthropic Messages) | `/messages` |
+
+Set `agents.api` to override the connection's protocol for the selected model.
+The same settings work with a direct provider. Use its versioned API base and
+its model ID. A local endpoint without authentication can omit `api_key`.
+Tool execution requires a model that supports function calling.
+
+Existing `providers.openai`, `providers.openrouter` and `providers.anthropic`
+settings also use the native streaming adapters. For example, direct OpenAI
+Responses uses `agents.provider: "openai"`, `agents.api: "responses"` and
+`OPENAI_API_KEY`. With `agents.provider` omitted or set to `auto`, Ori selects the first
+registered provider in alphabetical order. Set the name explicitly to pin your choice.
+
+### Responses sessions
+
+Ori defaults to `store: false`. It saves replayable output items locally, including
+reasoning, message phases, citations, refusals, search results and function calls.
+A resumed session sends these items back in their original order. Ori executes
+local functions by `call_id` and reports hosted search progress separately.
+If a session ends before a tool result is saved, Ori reports its outcome as
+unknown on resume. Web links and cited filenames appear with the final answer,
+including when reopening the transcript.
+
+Named connections under `providers.connections` also accept the following fields:
+
+| Field | Effect for Responses requests |
+|---|---|
+| `responses_store: true` | Allows the endpoint to store responses. Ori can then use `previous_response_id` and send only new input, including after a restart. |
+| `responses_web_search: true` | Offers the provider's hosted web search tool. |
+| `responses_vector_store_ids: ["vs_…"]` | Offers hosted file search over these existing provider vector stores. |
+
+Ori resends instructions on each call. If the history prefix changes, it can
+replay local history. If the endpoint reports that a previous response expired,
+Ori retries once with local history. Hosted tools require endpoint support.
+
+### Skills
+
+Ori looks for `SKILL.md` in the following order. The first skill with a given
+name wins.
+
+1. `<workspace>/skills/`
+2. `<workspace>/.agents/skills/`
+3. `~/.agents/skills/`
+4. Skills embedded in Ori
+
+A skill directory can be a symbolic link. To hide individual skills, put their
+frontmatter names in `skills.disabled` in `config.json`, for example
+`{"skills":{"disabled":["weather"]}}`. You can also toggle skills with
+`/skills` in interactive chat.
+
+### Chat channels
+
+Set `channels.telegram.token` or `channels.discord.token` in your configuration to enable the corresponding adapter. The existing `TELEGRAM_BOT_TOKEN` and `DISCORD_BOT_TOKEN` environment variables serve as fallbacks. Telegram also accepts `channels.telegram.allow_from` for inbound access control.
 
 ### MCP Servers
 
@@ -157,7 +255,7 @@ After building with `make build`, the `ori` binary will be created in the curren
 
 | Command | Description |
 |---------|-------------|
-| `ori onboard` | Initialize configuration (creates default config) |
+| `ori onboard` | Configure Ori interactively in a terminal, or create defaults in scripts |
 | `ori onboard --wizard` | Interactive configuration wizard |
 | `ori agent` | Run the agent |
 | `ori gateway` | Start gateway server |

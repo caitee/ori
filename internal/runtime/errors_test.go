@@ -23,9 +23,9 @@ func TestProviderErrorMapping(t *testing.T) {
 			name: "provider API key missing",
 			streamEvents: []llm.StreamEvent{
 				{
-					Kind:         llm.StreamEventError,
-					StopReason:   llm.StopReasonError,
-					ErrorMessage: "API key missing for provider anthropic",
+					Kind:       llm.StreamEventError,
+					StopReason: llm.StopReasonError,
+					Err:        errors.Wrap(nil, errors.CategoryProvider, errors.SeverityError, errors.CodeProviderAPIKeyMissing, "API key missing for provider anthropic", map[string]any{"provider": "anthropic"}, false),
 				},
 			},
 			wantCode:      errors.CodeProviderAPIKeyMissing,
@@ -38,7 +38,7 @@ func TestProviderErrorMapping(t *testing.T) {
 				{
 					Kind:         llm.StreamEventError,
 					StopReason:   llm.StopReasonError,
-					ErrorMessage: "HTTP 500: internal server error",
+					ErrorMessage: "HTTP 500: api key service unavailable",
 				},
 			},
 			wantCode:      errors.CodeProviderRequestFailed,

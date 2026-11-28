@@ -11,7 +11,7 @@ import (
 	"ori/internal/llm"
 	"ori/internal/skills"
 	"ori/internal/tool"
-	legacytools "ori/internal/tools"
+	"ori/internal/tools/mcp"
 )
 
 func TestManagementToggleSkillPersistsAndAppliesVisibility(t *testing.T) {
@@ -29,18 +29,17 @@ func TestManagementToggleSkillPersistsAndAppliesVisibility(t *testing.T) {
 		Config:      &config.Config{SourcePath: configPath},
 		ConfigPath:  configPath,
 		SkillLoader: loader,
-		HotApply: func() error {
-			applied++
-			return nil
+		PrepareHotApply: func(config.AgentDefaults) (func(), error) {
+			return func() { applied++ }, nil
 		},
 	})
 
-	msg, err := mgmt.ToggleSkill("demo")
+	enabled, err := mgmt.ToggleSkill("demo")
 	if err != nil {
 		t.Fatalf("ToggleSkill: %v", err)
 	}
-	if msg != "disabled demo" {
-		t.Fatalf("message = %q; want disabled demo", msg)
+	if enabled {
+		t.Fatal("expected disabled skill")
 	}
 	if got := loader.ListSkillNames(false); len(got) != 0 {
 		t.Fatalf("disabled skill should be hidden, got %v", got)
@@ -68,9 +67,8 @@ func TestManagementSaveConfigFieldsPersistsAndReportsRestart(t *testing.T) {
 	mgmt := NewManagementService(ManagementOptions{
 		Config:     cfg,
 		ConfigPath: configPath,
-		HotApply: func() error {
-			applied++
-			return nil
+		PrepareHotApply: func(config.AgentDefaults) (func(), error) {
+			return func() { applied++ }, nil
 		},
 	})
 
@@ -107,16 +105,16 @@ func TestManagementSaveConfigFieldsPersistsAndReportsRestart(t *testing.T) {
 func TestManagementToggleMCPServerRefreshesDirectTools(t *testing.T) {
 	tmp := t.TempDir()
 	mcpPath := filepath.Join(tmp, "mcp.json")
-	server := legacytools.MCPServerConfig{Name: "alpha", Command: "server", Enabled: true}
-	manager := legacytools.NewMCPManager(legacytools.MCPManagerOptions{
-		Config: &legacytools.MCPConfig{
-			Settings: legacytools.MCPSettings{DirectTools: legacytools.DirectToolSelector{All: true}},
-			Servers:  map[string]legacytools.MCPServerConfig{"alpha": server},
+	server := mcp.MCPServerConfig{Name: "alpha", Command: "server", Enabled: true}
+	manager := mcp.NewMCPManager(mcp.MCPManagerOptions{
+		Config: &mcp.MCPConfig{
+			Settings: mcp.MCPSettings{DirectTools: mcp.DirectToolSelector{All: true}},
+			Servers:  map[string]mcp.MCPServerConfig{"alpha": server},
 		},
-		Cache: &legacytools.MCPMetadataCache{Servers: map[string]legacytools.MCPServerMetadata{
+		Cache: &mcp.MCPMetadataCache{Servers: map[string]mcp.MCPServerMetadata{
 			"alpha": {
-				ConfigHash: legacytools.HashMCPServerConfig(server),
-				Tools: []legacytools.MCPToolMeta{{
+				ConfigHash: mcp.HashMCPServerConfig(server),
+				Tools: []mcp.MCPToolMeta{{
 					Name:        "echo",
 					Description: "echo input",
 					InputSchema: map[string]any{"type": "object"},
@@ -125,10 +123,10 @@ func TestManagementToggleMCPServerRefreshesDirectTools(t *testing.T) {
 		}},
 	})
 	reg := tool.NewRegistry()
-	reg.Register(legacytools.NewMCPProxyTool(manager))
-	reg.Register(legacytools.NewMCPSearchTool(manager))
-	reg.Register(legacytools.NewMCPDescribeTool(manager))
-	reg.Register(legacytools.NewMCPCallTool(manager))
+	reg.Register(mcp.NewMCPProxyTool(manager))
+	reg.Register(mcp.NewMCPSearchTool(manager))
+	reg.Register(mcp.NewMCPDescribeTool(manager))
+	reg.Register(mcp.NewMCPCallTool(manager))
 	for _, direct := range manager.DirectTools() {
 		reg.Register(direct)
 	}
@@ -162,24 +160,24 @@ func TestManagementToggleMCPServerRefreshesDirectTools(t *testing.T) {
 }
 
 func TestMCPSearchRefreshesDirectToolsThroughManagementHook(t *testing.T) {
-	server := legacytools.MCPServerConfig{Name: "alpha", Command: "server", Enabled: true}
+	server := mcp.MCPServerConfig{Name: "alpha", Command: "server", Enabled: true}
 	factory := &managementMCPFactory{
-		tools: []legacytools.MCPToolMeta{{
+		tools: []mcp.MCPToolMeta{{
 			Name:        "echo",
 			Description: "echo input",
 			InputSchema: map[string]any{"type": "object"},
 		}},
 	}
-	manager := legacytools.NewMCPManager(legacytools.MCPManagerOptions{
+	manager := mcp.NewMCPManager(mcp.MCPManagerOptions{
 		ClientFactory: factory,
-		Config: &legacytools.MCPConfig{
-			Settings: legacytools.MCPSettings{DirectTools: legacytools.DirectToolSelector{All: true}},
-			Servers:  map[string]legacytools.MCPServerConfig{"alpha": server},
+		Config: &mcp.MCPConfig{
+			Settings: mcp.MCPSettings{DirectTools: mcp.DirectToolSelector{All: true}},
+			Servers:  map[string]mcp.MCPServerConfig{"alpha": server},
 		},
 	})
 	reg := tool.NewRegistry()
-	reg.Register(legacytools.NewMCPProxyTool(manager))
-	reg.Register(legacytools.NewMCPSearchTool(manager))
+	reg.Register(mcp.NewMCPProxyTool(manager))
+	reg.Register(mcp.NewMCPSearchTool(manager))
 	if reg.Has("mcp_alpha_echo") {
 		t.Fatalf("direct MCP tool should not exist before metadata refresh")
 	}
@@ -211,10 +209,10 @@ description: "Demo skill"
 }
 
 type managementMCPFactory struct {
-	tools []legacytools.MCPToolMeta
+	tools []mcp.MCPToolMeta
 }
 
-func (f *managementMCPFactory) Connect(ctx context.Context, cfg legacytools.MCPServerConfig) (legacytools.MCPClientSession, error) {
+func (f *managementMCPFactory) Connect(ctx context.Context, cfg mcp.MCPServerConfig) (mcp.MCPClientSession, error) {
 	return &managementMCPSession{factory: f}, nil
 }
 
@@ -222,28 +220,28 @@ type managementMCPSession struct {
 	factory *managementMCPFactory
 }
 
-func (s *managementMCPSession) ListTools(ctx context.Context) ([]legacytools.MCPToolMeta, error) {
+func (s *managementMCPSession) ListTools(ctx context.Context) ([]mcp.MCPToolMeta, error) {
 	return s.factory.tools, nil
 }
 
-func (s *managementMCPSession) CallTool(ctx context.Context, name string, args map[string]any) (legacytools.MCPCallResult, error) {
-	return legacytools.MCPCallResult{Content: []llm.Content{llm.TextContent{Text: "ok"}}}, nil
+func (s *managementMCPSession) CallTool(ctx context.Context, name string, args map[string]any) (mcp.MCPCallResult, error) {
+	return mcp.MCPCallResult{Content: []llm.Content{llm.TextContent{Text: "ok"}}}, nil
 }
 
-func (s *managementMCPSession) ListResources(ctx context.Context) ([]legacytools.MCPResourceMeta, error) {
+func (s *managementMCPSession) ListResources(ctx context.Context) ([]mcp.MCPResourceMeta, error) {
 	return nil, nil
 }
 
-func (s *managementMCPSession) ReadResource(ctx context.Context, uri string) (legacytools.MCPCallResult, error) {
-	return legacytools.MCPCallResult{}, nil
+func (s *managementMCPSession) ReadResource(ctx context.Context, uri string) (mcp.MCPCallResult, error) {
+	return mcp.MCPCallResult{}, nil
 }
 
-func (s *managementMCPSession) ListPrompts(ctx context.Context) ([]legacytools.MCPPromptMeta, error) {
+func (s *managementMCPSession) ListPrompts(ctx context.Context) ([]mcp.MCPPromptMeta, error) {
 	return nil, nil
 }
 
-func (s *managementMCPSession) GetPrompt(ctx context.Context, name string, args map[string]any) (legacytools.MCPCallResult, error) {
-	return legacytools.MCPCallResult{}, nil
+func (s *managementMCPSession) GetPrompt(ctx context.Context, name string, args map[string]any) (mcp.MCPCallResult, error) {
+	return mcp.MCPCallResult{}, nil
 }
 
 func (s *managementMCPSession) ServerInstructions() string { return "" }
@@ -270,5 +268,16 @@ func readManagementJSON(t *testing.T, path string, dest any) {
 	}
 	if err := json.Unmarshal(data, dest); err != nil {
 		t.Fatalf("Unmarshal: %v\n%s", err, string(data))
+	}
+}
+
+func TestConfigWriteFailureLeavesRuntimeAndConfigAlone(t *testing.T) {
+	// A directory at the file path makes the write fail on every platform.
+	cfg := &config.Config{Agents: config.AgentDefaults{Model: "original"}}
+	mgmt := NewManagementService(ManagementOptions{Config: cfg, ConfigPath: t.TempDir(), PrepareHotApply: func(config.AgentDefaults) (func(), error) {
+		return func() { t.Error("applied a failed write") }, nil
+	}})
+	if _, err := mgmt.SaveConfigFields(map[string]string{"agents.model": "edited"}); err == nil || cfg.Agents.Model != "original" {
+		t.Fatalf("failed write: err=%v model=%s", err, cfg.Agents.Model)
 	}
 }

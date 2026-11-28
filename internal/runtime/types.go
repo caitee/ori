@@ -39,13 +39,14 @@ func Unwrap(msg AgentMessage) (llm.Message, bool) {
 
 // Options configure a new Agent. Fields map directly to pi-mono AgentOptions.
 type Options struct {
-	SystemPrompt   string
-	Model          llm.Model
-	ThinkingLevel  string
-	Temperature    float64
-	MaxTokens      int
-	Tools          []tool.AgentTool
-	InitialHistory []AgentMessage
+	SystemPrompt      string
+	Model             llm.Model
+	ThinkingLevel     string
+	Temperature       float64
+	MaxTokens         int
+	MaxToolIterations int // Maximum tool batches per run. Nonpositive values leave the run unlimited.
+	Tools             []tool.AgentTool
+	InitialHistory    []AgentMessage
 
 	StreamFn         llm.StreamFn
 	ConvertToLLM     ConvertToLLM

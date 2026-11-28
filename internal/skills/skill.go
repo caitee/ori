@@ -389,20 +389,22 @@ func ListSkillDirs(basePath string) ([]skillFileInfo, error) {
 		if walkErr != nil {
 			return nil
 		}
-		if !entry.IsDir() {
+		if !entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
 			return nil
 		}
 		if path == basePath {
 			return nil
 		}
 		skillFile := filepath.Join(path, "SKILL.md")
-		if _, err := os.Stat(skillFile); err == nil {
+		if info, err := os.Stat(skillFile); err == nil && info.Mode().IsRegular() {
 			skills = append(skills, skillFileInfo{
 				Name:   entry.Name(),
 				Path:   skillFile,
 				Source: "directory",
 			})
-			return filepath.SkipDir
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
 		}
 		return nil
 	})

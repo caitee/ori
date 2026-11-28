@@ -2,9 +2,9 @@ package main
 
 import (
 	"fmt"
-	"log/slog"
 	"os"
-	"path/filepath"
+	"sort"
+	"strings"
 
 	"ori/internal/config"
 
@@ -14,7 +14,7 @@ import (
 var statusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show ori status",
-	Run:   runStatus,
+	RunE:  runStatus,
 }
 
 var statusConfigFlag string
@@ -23,26 +23,13 @@ func init() {
 	statusCmd.Flags().StringVarP(&statusConfigFlag, "config", "c", "", "Config file path")
 }
 
-func runStatus(cmd *cobra.Command, args []string) {
+func runStatus(cmd *cobra.Command, args []string) error {
 	cfg, err := config.Load(statusConfigFlag)
 	if err != nil {
-		slog.Warn("failed to load config", "error", err)
-		cfg = &config.Config{}
+		return fmt.Errorf("load config: %w", err)
 	}
-
-	// Get config path
-	configPath := statusConfigFlag
-	if configPath == "" {
-		homeDir, _ := os.UserHomeDir()
-		configPath = filepath.Join(homeDir, ".ori", "config.json")
-	}
-
-	// Get workspace path
+	configPath := cfg.SourcePath
 	workspace := cfg.Agents.Workspace
-	if workspace == "" {
-		homeDir, _ := os.UserHomeDir()
-		workspace = filepath.Join(homeDir, ".ori", "workspace")
-	}
 
 	fmt.Printf("%s ori Status\n\n", logo)
 
@@ -63,39 +50,24 @@ func runStatus(cmd *cobra.Command, args []string) {
 	fmt.Println()
 
 	// Model info
-	fmt.Printf("Model: %s\n", cfg.Agents.Model)
-	fmt.Printf("Provider: %s\n", cfg.Agents.Provider)
+	fmt.Printf("Model: %s\n", firstNonEmpty(cfg.Agents.Model, "provider default"))
+	fmt.Printf("Provider: %s\n", firstNonEmpty(cfg.Agents.Provider, "auto"))
+	for _, name := range configuredProviders(cfg.Providers) {
+		fmt.Printf("%s: ✓ configured\n", name)
+	}
+	return nil
+}
 
-	// Check API keys
-	if cfg.Providers.OpenAI != nil {
-		if k, ok := cfg.Providers.OpenAI["api_key"].(string); ok && k != "" {
-			fmt.Println("OpenAI: ✓ configured")
-		} else {
-			fmt.Println("OpenAI: not configured")
+func configuredProviders(cfg config.ProvidersConfig) []string {
+	var names []string
+	for name, slot := range map[string]map[string]any{"OpenAI": cfg.OpenAI, "Anthropic": cfg.Anthropic, "OpenRouter": cfg.OpenRouter} {
+		if config.ProviderAPIKey(slot, strings.ToUpper(name)+"_API_KEY") != "" {
+			names = append(names, name)
 		}
 	}
-
-	if cfg.Providers.OpenRouter != nil {
-		if k, ok := cfg.Providers.OpenRouter["api_key"].(string); ok && k != "" {
-			fmt.Println("OpenRouter: ✓ configured")
-		} else {
-			fmt.Println("OpenRouter: not configured")
-		}
+	for name := range cfg.Connections {
+		names = append(names, name)
 	}
-
-	if cfg.Providers.Anthropic != nil {
-		if k, ok := cfg.Providers.Anthropic["api_key"].(string); ok && k != "" {
-			fmt.Println("Anthropic: ✓ configured")
-		} else {
-			fmt.Println("Anthropic: not configured")
-		}
-	}
-
-	if cfg.Providers.Minimax != nil {
-		if k, ok := cfg.Providers.Minimax["api_key"].(string); ok && k != "" {
-			fmt.Println("MiniMax: ✓ configured")
-		} else {
-			fmt.Println("MiniMax: not configured")
-		}
-	}
+	sort.Strings(names)
+	return names
 }

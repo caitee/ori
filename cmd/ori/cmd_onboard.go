@@ -5,11 +5,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+
+	"golang.org/x/term"
+	"gopkg.in/yaml.v3"
 
 	"ori/internal/config"
 
 	"github.com/spf13/cobra"
-	"os/user"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbletea"
@@ -40,7 +45,7 @@ func runOnboard(cmd *cobra.Command, args []string) {
 			fmt.Fprintf(os.Stderr, "Error getting home directory: %v\n", err)
 			os.Exit(1)
 		}
-		configPath = filepath.Join(homeDir, ".ori", "config.json")
+		configPath = config.DefaultConfigPath(homeDir)
 	}
 
 	configDir := filepath.Dir(configPath)
@@ -49,73 +54,29 @@ func runOnboard(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	// Run wizard if requested
-	if onboardWizardFlag {
-		_, saved, err := RunWizard()
+	cfg := getDefaultConfig()
+	cfg.Agents.Workspace = onboardWorkspaceFlag
+	interactive := onboardWizardFlag
+	if cmd != nil && !cmd.Flags().Changed("wizard") {
+		interactive = term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+	}
+	if interactive {
+		selected, saved, err := RunWizard(configPath, onboardWorkspaceFlag)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error running wizard: %v\n", err)
 			os.Exit(1)
 		}
 		if !saved {
-			fmt.Println("Wizard cancelled, no changes made.")
+			fmt.Println("Wizard cancelled.")
 			return
 		}
-		fmt.Println()
-		fmt.Printf("Configuration saved to %s\n", configPath)
-		fmt.Println()
-		printOnboardNextSteps(configPath)
-		return
-	}
-
-	// Non-interactive mode: check if config exists
-	if _, err := os.Stat(configPath); err == nil {
+		cfg = *selected
+	} else if err := createConfig(configPath, &cfg); os.IsExist(err) {
 		fmt.Printf("Config already exists at %s\n", configPath)
-		fmt.Println("Use --wizard flag for interactive configuration, or manually edit the config file.")
+		fmt.Println("Use --wizard to edit it.")
 		return
-	}
-
-	// Create default configuration
-	cfg := config.Config{
-		Agents: config.AgentDefaults{
-			Model:               "claude-opus-4-5",
-			Provider:            "auto",
-			MaxTokens:           8192,
-			ContextWindowTokens: 65536,
-			Temperature:         0.1,
-			MaxToolIterations:   40,
-		},
-		Gateway: config.GatewayConfig{
-			Host: "0.0.0.0",
-			Port: 18790,
-		},
-		Tools: config.ToolsConfig{
-			Web: config.WebConfig{
-				SearchProvider: "brave",
-			},
-		},
-		Channels: config.ChannelsConfig{
-			SendProgress:  true,
-			SendToolHints: true,
-		},
-	}
-
-	// Apply workspace override if specified
-	if onboardWorkspaceFlag != "" {
-		cfg.Agents.Workspace = onboardWorkspaceFlag
-	}
-
-	// Save config
-	file, err := os.Create(configPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating config file: %v\n", err)
-		os.Exit(1)
-	}
-	defer file.Close()
-
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "Error writing config file: %v\n", err)
+	} else if err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating config: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -123,7 +84,7 @@ func runOnboard(cmd *cobra.Command, args []string) {
 	workspace := cfg.Agents.Workspace
 	if workspace == "" {
 		homeDir, _ := os.UserHomeDir()
-		workspace = filepath.Join(homeDir, ".ori", "workspace")
+		workspace = config.DefaultWorkspace(homeDir)
 	}
 	if err := os.MkdirAll(workspace, 0755); err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating workspace: %v\n", err)
@@ -131,19 +92,13 @@ func runOnboard(cmd *cobra.Command, args []string) {
 	}
 
 	fmt.Println()
-	fmt.Printf("Created config at %s\n", configPath)
-	fmt.Printf("Created workspace at %s\n", workspace)
+	fmt.Printf("Configuration saved to %s\n", configPath)
+	fmt.Printf("Workspace: %s\n", workspace)
 	fmt.Println()
-	printOnboardNextSteps(configPath)
-}
-
-func printOnboardNextSteps(configPath string) {
-	fmt.Println("Next steps:")
-	fmt.Printf("  1. Add your API key to %s\n", configPath)
-	fmt.Println("     Get one at: https://openrouter.ai/keys")
-	fmt.Printf("  2. Chat: ./ori agent -m \"Hello!\"\n")
-	fmt.Println()
-	fmt.Println("Want Telegram/WhatsApp? See: https://github.com/HKUDS/nanobot#-chat-apps")
+	if len(configuredProviders(cfg.Providers)) == 0 {
+		fmt.Printf("Configure a provider in %s or run ori onboard --wizard.\n", configPath)
+	}
+	fmt.Println("Start a chat with ori agent.")
 }
 
 // Wizard state
@@ -152,6 +107,11 @@ type wizardState int
 const (
 	stateMainMenu wizardState = iota
 	stateProviderMenu
+	stateConnectionProtocol
+	stateConnectionAddress
+	stateConnectionKey
+	stateConnectionAccount
+	stateConnectionModel
 	stateAgentSettings
 	stateGatewaySettings
 	stateToolsSettings
@@ -189,6 +149,8 @@ var (
 
 type wizardModel struct {
 	cfg           config.Config
+	connection    wizardConnection
+	inputError    string
 	state         wizardState
 	cursor        int
 	fieldCursor   int
@@ -207,6 +169,13 @@ func (m *wizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		return m.handleKey(msg)
+	default:
+		switch m.state {
+		case stateEditField, stateConnectionAddress, stateConnectionKey, stateConnectionModel:
+			var cmd tea.Cmd
+			m.textInput, cmd = m.textInput.Update(msg)
+			return m, cmd
+		}
 	}
 	return m, nil
 }
@@ -215,8 +184,12 @@ func (m *wizardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.state {
 	case stateMainMenu:
 		return m.handleMainMenu(msg)
-	case stateProviderMenu:
-		return m.handleProviderMenu(msg)
+	case stateConnectionAccount:
+		return m.handleConnectionAccount(msg)
+	case stateProviderMenu, stateConnectionProtocol:
+		return m.handleConnectionMenu(msg)
+	case stateConnectionAddress, stateConnectionKey, stateConnectionModel:
+		return m.handleConnectionField(msg)
 	case stateAgentSettings:
 		return m.handleAgentSettings(msg)
 	case stateGatewaySettings:
@@ -281,47 +254,8 @@ func (m *wizardModel) handleMainMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *wizardModel) handleProviderMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	choices := []string{
-		"OpenAI",
-		"Azure OpenAI",
-		"Anthropic",
-		"OpenRouter",
-		"MiniMax",
-		"<- Back",
-	}
-
-	switch msg.String() {
-	case "up", "k":
-		if m.cursor > 0 {
-			m.cursor--
-		}
-	case "down", "j":
-		if m.cursor < len(choices)-1 {
-			m.cursor++
-		}
-	case "enter", " ":
-		if m.cursor == 5 {
-			m.state = stateMainMenu
-			m.cursor = 0
-		} else {
-			// Enter edit mode for provider API key
-			provider := choices[m.cursor]
-			m.editFieldName = provider
-			m.state = stateEditField
-			m.editValue = m.getProviderAPIKey(provider)
-			m.textInput = textinput.New()
-			m.textInput.Placeholder = "API Key"
-			m.textInput.EchoMode = textinput.EchoPassword
-			m.textInput.Focus()
-		}
-	case "esc":
-		m.state = stateMainMenu
-		m.cursor = 0
-	case "ctrl+c":
-		return m, tea.Quit
-	}
-	return m, nil
+func wizardProviderNames() []string {
+	return []string{"OpenAI", "Anthropic", "OpenRouter"}
 }
 
 func (m *wizardModel) handleAgentSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -352,6 +286,7 @@ func (m *wizardModel) handleAgentSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.state = stateEditField
 			m.editValue = m.getAgentField(choices[m.cursor])
 			m.textInput = textinput.New()
+			m.textInput.SetValue(m.editValue)
 			m.textInput.Placeholder = choices[m.cursor]
 			m.textInput.Focus()
 		}
@@ -389,6 +324,7 @@ func (m *wizardModel) handleGatewaySettings(msg tea.KeyMsg) (tea.Model, tea.Cmd)
 			m.state = stateEditField
 			m.editValue = m.getGatewayField(choices[m.cursor])
 			m.textInput = textinput.New()
+			m.textInput.SetValue(m.editValue)
 			m.textInput.Placeholder = choices[m.cursor]
 			m.textInput.Focus()
 		}
@@ -426,6 +362,7 @@ func (m *wizardModel) handleToolsSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.state = stateEditField
 			m.editValue = m.getToolsField(choices[m.cursor])
 			m.textInput = textinput.New()
+			m.textInput.SetValue(m.editValue)
 			m.textInput.Placeholder = choices[m.cursor]
 			if choices[m.cursor] == "Web Search API Key" {
 				m.textInput.EchoMode = textinput.EchoPassword
@@ -444,11 +381,25 @@ func (m *wizardModel) handleToolsSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *wizardModel) handleEditField(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEnter:
-		// Save the value
-		m.saveEditValue()
+		if m.getPreviousState() == stateProviderMenu {
+			previous := m.effectiveConnection()
+			if err := m.selectPreset(); err != nil {
+				m.inputError = err.Error()
+				return m, nil
+			}
+			m.saveEditValue()
+			if m.effectiveConnection() != previous {
+				m.cfg.Agents.Model = ""
+				m.cfg.Agents.API = ""
+			}
+		} else {
+			m.saveEditValue()
+		}
+		m.inputError = ""
 		m.state = m.getPreviousState()
 		m.textInput = textinput.Model{}
 	case tea.KeyEscape:
+		m.inputError = ""
 		m.state = m.getPreviousState()
 		m.textInput = textinput.Model{}
 	case tea.KeyCtrlC:
@@ -471,7 +422,7 @@ func (m *wizardModel) handleViewSummary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *wizardModel) getPreviousState() wizardState {
 	switch m.editFieldName {
-	case "OpenAI", "Azure OpenAI", "Anthropic", "OpenRouter", "MiniMax":
+	case "OpenAI", "Anthropic", "OpenRouter":
 		return stateProviderMenu
 	case "Model", "Temperature", "Max Tokens", "Context Window Tokens", "Max Tool Iterations":
 		return stateAgentSettings
@@ -491,27 +442,17 @@ func (m *wizardModel) saveEditValue() {
 		if m.cfg.Providers.OpenAI == nil {
 			m.cfg.Providers.OpenAI = make(map[string]any)
 		}
-		m.cfg.Providers.OpenAI["api_key"] = value
-	case "Azure OpenAI":
-		if m.cfg.Providers.Azure == nil {
-			m.cfg.Providers.Azure = make(map[string]any)
-		}
-		m.cfg.Providers.Azure["api_key"] = value
+		m.cfg.Providers.OpenAI["api_key"] = strings.TrimSpace(value)
 	case "Anthropic":
 		if m.cfg.Providers.Anthropic == nil {
 			m.cfg.Providers.Anthropic = make(map[string]any)
 		}
-		m.cfg.Providers.Anthropic["api_key"] = value
+		m.cfg.Providers.Anthropic["api_key"] = strings.TrimSpace(value)
 	case "OpenRouter":
 		if m.cfg.Providers.OpenRouter == nil {
 			m.cfg.Providers.OpenRouter = make(map[string]any)
 		}
-		m.cfg.Providers.OpenRouter["api_key"] = value
-	case "MiniMax":
-		if m.cfg.Providers.Minimax == nil {
-			m.cfg.Providers.Minimax = make(map[string]any)
-		}
-		m.cfg.Providers.Minimax["api_key"] = value
+		m.cfg.Providers.OpenRouter["api_key"] = strings.TrimSpace(value)
 	case "Model":
 		m.cfg.Agents.Model = value
 	case "Temperature":
@@ -533,19 +474,31 @@ func (m *wizardModel) saveEditValue() {
 	}
 }
 
+// Match the runtime's alphabetical auto selection before editing credentials.
+func (m *wizardModel) effectiveConnection() string {
+	name := strings.ToLower(m.cfg.Agents.Provider)
+	if name != "" && name != "auto" {
+		return name
+	}
+	names := configuredProviders(m.cfg.Providers)
+	if len(names) == 0 {
+		return ""
+	}
+	for i := range names {
+		names[i] = strings.ToLower(names[i])
+	}
+	return slices.Min(names)
+}
+
 func (m *wizardModel) getProviderAPIKey(provider string) string {
 	var providerMap map[string]any
 	switch provider {
 	case "OpenAI":
 		providerMap = m.cfg.Providers.OpenAI
-	case "Azure OpenAI":
-		providerMap = m.cfg.Providers.Azure
 	case "Anthropic":
 		providerMap = m.cfg.Providers.Anthropic
 	case "OpenRouter":
 		providerMap = m.cfg.Providers.OpenRouter
-	case "MiniMax":
-		providerMap = m.cfg.Providers.Minimax
 	}
 	if providerMap == nil {
 		return ""
@@ -610,26 +563,21 @@ func (m *wizardModel) viewConfigSummary() string {
 	summary += fmt.Sprintf("  Web Search Provider: %s\n\n", m.cfg.Tools.Web.SearchProvider)
 
 	summary += "Providers:\n"
-	if apiKey := m.getProviderAPIKey("OpenAI"); apiKey != "" {
-		summary += "  OpenAI: configured\n"
-	} else {
-		summary += "  OpenAI: not configured\n"
-	}
-	if apiKey := m.getProviderAPIKey("OpenRouter"); apiKey != "" {
-		summary += "  OpenRouter: configured\n"
-	} else {
-		summary += "  OpenRouter: not configured\n"
-	}
-	if apiKey := m.getProviderAPIKey("MiniMax"); apiKey != "" {
-		summary += "  MiniMax: configured\n"
-	} else {
-		summary += "  MiniMax: not configured\n"
+	for _, name := range wizardProviderNames() {
+		status := "not configured"
+		if m.getProviderAPIKey(name) != "" {
+			status = "configured"
+		}
+		summary += fmt.Sprintf("  %s: %s\n", name, status)
 	}
 
 	return summary
 }
 
 func (m *wizardModel) View() string {
+	if m.state == stateConnectionAddress || m.state == stateConnectionKey || m.state == stateConnectionModel {
+		return m.viewConnectionField()
+	}
 	if m.state == stateEditField {
 		return m.viewEditField()
 	}
@@ -647,7 +595,11 @@ func (m *wizardModel) View() string {
 	case stateMainMenu:
 		s += m.viewMainMenu()
 	case stateProviderMenu:
-		s += m.viewProviderMenu()
+		s += m.viewChoiceMenu("Model connection", m.connectionChoices())
+	case stateConnectionProtocol:
+		s += m.viewChoiceMenu("Protocol", protocolLabels())
+	case stateConnectionAccount:
+		s += m.viewChoiceMenu("Account for this API key", []string{"Different account: reset connection settings", "Same account: keep connection settings"})
 	case stateAgentSettings:
 		s += m.viewAgentSettings()
 	case stateGatewaySettings:
@@ -688,19 +640,9 @@ func (m *wizardModel) viewMainMenu() string {
 	return s
 }
 
-func (m *wizardModel) viewProviderMenu() string {
-	choices := []string{
-		"OpenAI",
-		"Azure OpenAI",
-		"Anthropic",
-		"OpenRouter",
-		"MiniMax",
-		"<- Back",
-	}
-
+func (m *wizardModel) viewChoiceMenu(title string, choices []string) string {
 	var s string
-	s += headerStyle.Render("LLM Provider Configuration") + "\n"
-	s += dimmedStyle.Render("Select a provider to configure API key") + "\n"
+	s += headerStyle.Render(title) + "\n"
 	s += "\n"
 
 	for i, choice := range choices {
@@ -854,7 +796,13 @@ func (m *wizardModel) viewEditField() string {
 
 	// Show text input
 	s += prompt + m.textInput.View() + "\n"
+	if m.getPreviousState() == stateProviderMenu && m.getProviderAPIKey(m.editFieldName) != "" {
+		s += dimmedStyle.Render("Leave blank to remove the saved key.") + "\n"
+	}
 
+	if m.inputError != "" {
+		s += warningStyle.Render(m.inputError) + "\n"
+	}
 	s += dimmedStyle.Render("\nEnter to save, Escape to cancel\n")
 
 	return s
@@ -868,26 +816,25 @@ func maskString(s string) string {
 }
 
 // RunWizard runs the interactive onboard wizard
-func RunWizard() (*config.Config, bool, error) {
-	usr, err := user.Current()
-	if err != nil {
+func RunWizard(configPath, workspace string) (*config.Config, bool, error) {
+	if err := config.ValidateEditablePath(configPath); err != nil {
 		return nil, false, err
 	}
-	configDir := filepath.Join(usr.HomeDir, ".ori")
-	configPath := filepath.Join(configDir, "config.json")
-
-	// Determine starting config
-	var cfg config.Config
-	if _, statErr := os.Stat(configPath); statErr == nil {
-		// Config exists, load it
-		loadedCfg, err := config.Load("")
-		if err == nil && loadedCfg != nil {
-			cfg = *loadedCfg
-		} else {
-			cfg = getDefaultConfig()
+	cfg := getDefaultConfig()
+	var original map[string]any
+	if _, err := os.Stat(configPath); err == nil {
+		loaded, err := config.Load(configPath)
+		if err != nil {
+			return nil, false, err
 		}
-	} else {
-		cfg = getDefaultConfig()
+		cfg = *loaded
+		original = wizardFields(&cfg)
+	} else if !os.IsNotExist(err) {
+		return nil, false, err
+	}
+
+	if workspace != "" {
+		cfg.Agents.Workspace = workspace
 	}
 
 	// Create model with full initialization
@@ -914,8 +861,14 @@ func RunWizard() (*config.Config, bool, error) {
 	}
 
 	if wm.saved {
-		os.MkdirAll(configDir, 0755)
-		saveConfig(&wm.cfg, configPath)
+		if original == nil {
+			err = createConfig(configPath, &wm.cfg)
+		} else {
+			err = saveConfig(&wm.cfg, configPath, original)
+		}
+		if err != nil {
+			return nil, false, err
+		}
 		return &wm.cfg, true, nil
 	}
 
@@ -925,7 +878,6 @@ func RunWizard() (*config.Config, bool, error) {
 func getDefaultConfig() config.Config {
 	return config.Config{
 		Agents: config.AgentDefaults{
-			Model:               "claude-opus-4-5",
 			Provider:            "auto",
 			MaxTokens:           8192,
 			ContextWindowTokens: 65536,
@@ -934,40 +886,79 @@ func getDefaultConfig() config.Config {
 		},
 		Gateway: config.GatewayConfig{
 			Host: "0.0.0.0",
-			Port: 18790,
+			Port: config.DefaultGatewayPort,
 		},
-		Tools: config.ToolsConfig{
-			Web: config.WebConfig{
-				SearchProvider: "brave",
-			},
-		},
-		Providers: config.ProvidersConfig{},
 	}
 }
 
-func saveConfig(cfg *config.Config, path string) error {
-	file, err := os.Create(path)
+// createConfig only creates new files, including when two onboard commands race.
+func createConfig(path string, cfg *config.Config) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	if err := config.ValidateEditablePath(path); err != nil {
+		return err
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".yaml", ".yml":
+		// Use the same field names and omissions as the JSON representation.
+		var fields map[string]any
+		if err := yaml.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		data, err = yaml.Marshal(fields)
+		if err != nil {
+			return err
+		}
+	default:
+		data = append(data, '\n')
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	return file.Close()
+}
 
+func wizardFields(cfg *config.Config) map[string]any {
 	webSettings := map[string]any{
 		"search_provider": cfg.Tools.Web.SearchProvider,
 	}
-	if cfg.Tools.Web.SearchAPIKey != "" {
-		webSettings["search_api_key"] = cfg.Tools.Web.SearchAPIKey
+	webSettings["search_api_key"] = cfg.Tools.Web.SearchAPIKey
+	providers := map[string]any{}
+	for name, slot := range map[string]map[string]any{
+		"openai": cfg.Providers.OpenAI, "anthropic": cfg.Providers.Anthropic,
+		"openrouter": cfg.Providers.OpenRouter,
+	} {
+		if slot != nil {
+			preset := map[string]any{}
+			for _, field := range []string{"api_base", "api_key"} {
+				if v, ok := slot[field].(string); ok {
+					preset[field] = v
+				}
+			}
+			providers[name] = preset
+		}
 	}
-	if cfg.Tools.Web.SearchBaseURL != "" {
-		webSettings["search_base_url"] = cfg.Tools.Web.SearchBaseURL
+	connections := map[string]any{}
+	for name, conn := range cfg.Providers.Connections {
+		fields := map[string]any{"api": conn.API, "api_base": conn.APIBase, "api_key": conn.APIKey}
+		fields["responses_store"] = conn.ResponsesStore
+		fields["responses_web_search"] = conn.ResponsesWebSearch
+		fields["responses_vector_store_ids"] = slices.Clone(conn.ResponsesVectorStoreIDs)
+		connections[name] = fields
 	}
-	if cfg.Tools.Web.SearchMaxResults > 0 {
-		webSettings["search_max_results"] = cfg.Tools.Web.SearchMaxResults
-	}
-
-	// Simple JSON output
-	importance := map[string]any{
+	providers["connections"] = connections
+	return map[string]any{
 		"agents": map[string]any{
+			"api":                   cfg.Agents.API,
+			"workspace":             cfg.Agents.Workspace,
 			"model":                 cfg.Agents.Model,
 			"provider":              cfg.Agents.Provider,
 			"max_tokens":            cfg.Agents.MaxTokens,
@@ -982,11 +973,78 @@ func saveConfig(cfg *config.Config, path string) error {
 		"tools": map[string]any{
 			"web": webSettings,
 		},
-		"providers": cfg.Providers,
+		"providers": providers,
 	}
+}
 
-	// Pretty print using encoding/json
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(importance)
+func saveConfig(cfg *config.Config, path string, original map[string]any) error {
+	patch := wizardFields(cfg)
+	pruneUnchanged(patch, original)
+	if len(patch) == 0 {
+		return nil
+	}
+	return config.PatchConfigFileChecked(path, patch, func(latest *config.Config) error {
+		current := wizardFields(latest)
+		// Provider, model and override form one selection. A connection's
+		// credentials, endpoint and hosted tools must also move together.
+		agents, _ := patch["agents"].(map[string]any)
+		selectionChanged := false
+		for _, key := range []string{"provider", "api", "model"} {
+			if _, ok := agents[key]; ok {
+				selectionChanged = true
+			}
+		}
+		providers, _ := patch["providers"].(map[string]any)
+		names := map[string]bool{}
+		for name := range providers {
+			if name != "connections" {
+				names[name] = true
+			}
+		}
+		connections, _ := providers["connections"].(map[string]any)
+		for name := range connections {
+			names[name] = true
+		}
+		if selectionChanged {
+			for _, key := range []string{"provider", "api", "model"} {
+				if original["agents"].(map[string]any)[key] != current["agents"].(map[string]any)[key] {
+					return fmt.Errorf("model selection changed on disk; reopen the wizard")
+				}
+			}
+			names[strings.ToLower(cfg.Agents.Provider)] = true
+		}
+		for name := range names {
+			if !reflect.DeepEqual(wizardProviderFields(original, name), wizardProviderFields(current, name)) {
+				return fmt.Errorf("connection %q changed on disk; reopen the wizard", name)
+			}
+		}
+		return nil
+	})
+}
+
+func wizardProviderFields(fields map[string]any, name string) any {
+	providers := fields["providers"].(map[string]any)
+	connections := providers["connections"].(map[string]any)
+	if conn, ok := connections[name]; ok {
+		return conn
+	}
+	if name == "connections" {
+		return nil
+	}
+	return providers[name]
+}
+
+// Keep only the fields the user edited.
+func pruneUnchanged(patch, original map[string]any) {
+	for key, value := range patch {
+		if nested, ok := value.(map[string]any); ok {
+			before, _ := original[key].(map[string]any)
+			pruneUnchanged(nested, before)
+			if len(nested) == 0 {
+				delete(patch, key)
+			}
+		} else if reflect.DeepEqual(value, original[key]) {
+			delete(patch, key)
+		}
+	}
 }

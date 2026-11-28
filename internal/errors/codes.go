@@ -6,20 +6,20 @@ import stderrors "errors"
 type Code string
 
 const (
-	CodeProviderAPIKeyMissing Code = "provider.api_key_missing"
-	CodeProviderRequestFailed Code = "provider.request_failed"
+	CodeProviderAPIKeyMissing        Code = "provider.api_key_missing"
+	CodeProviderAuthenticationFailed Code = "provider.authentication_failed"
+	CodeProviderRequestFailed        Code = "provider.request_failed"
 
 	CodeToolExecutionTimeout Code = "tool.execution_timeout"
 	CodeToolNotFound         Code = "tool.not_found"
+	CodeToolNotAllowed       Code = "tool.not_allowed"
 
-	CodeRuntimeContextOverflow Code = "runtime.context_overflow"
-	CodeRuntimeInternalError   Code = "runtime.internal_error"
+	CodeRuntimeContextOverflow    Code = "runtime.context_overflow"
+	CodeRuntimeToolIterationLimit Code = "runtime.tool_iteration_limit"
+	CodeRuntimeInternalError      Code = "runtime.internal_error"
 
 	CodeConfigInvalid      Code = "config.invalid"
 	CodeConfigMissingValue Code = "config.missing_value"
-
-	CodePluginLoadFailed     Code = "plugin.load_failed"
-	CodePluginExecutionError Code = "plugin.execution_error"
 )
 
 // IsContextOverflow reports whether err is a structured context overflow error.

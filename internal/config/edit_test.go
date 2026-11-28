@@ -100,3 +100,52 @@ func readJSONTestFile(t *testing.T, path string, dest any) {
 		t.Fatalf("Unmarshal: %v\n%s", err, string(data))
 	}
 }
+
+func TestYAMLPatchPreservesIndependentConnection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	writeConfigTestFile(t, path, `template: &endpoint
+  api: chat
+  api_base: https://one.test
+  api_key: one
+providers:
+  connections:
+    first: *endpoint
+    second: *endpoint
+`)
+	if err := PatchConfigFile(path, map[string]any{"providers": map[string]any{"connections": map[string]any{"first": map[string]any{"api_base": "https://two.test", "api_key": "two"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := cfg.Providers.Connections["first"], cfg.Providers.Connections["second"]
+	if first.API != "chat" || first.APIBase != "https://two.test" || first.APIKey != "two" || second.APIBase != "https://one.test" || second.APIKey != "one" {
+		t.Fatal("editing a YAML alias changed another connection")
+	}
+}
+
+func TestEditingReferencedYAMLScalar(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	writeConfigTestFile(t, path, `providers:
+  connections:
+    lab:
+      api: chat
+      api_base: &base https://a.test
+    other:
+      api: responses
+      api_base: *base
+      api_key: other
+`)
+	if err := PatchConfigFile(path, map[string]any{"providers": map[string]any{"connections": map[string]any{"lab": map[string]any{"api_base": "https://b.test"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lab, other := cfg.Providers.Connections["lab"], cfg.Providers.Connections["other"]
+	if lab.APIBase != "https://b.test" || other.APIBase != "https://a.test" || other.APIKey != "other" {
+		t.Fatal("updating the anchor changed an unrelated endpoint")
+	}
+}

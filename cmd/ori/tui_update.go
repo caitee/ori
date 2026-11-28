@@ -51,7 +51,17 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case responseMsg:
+		if (msg.sessionKey != "" && msg.sessionKey != m.sessionKey) || (msg.chatID != "" && msg.chatID != m.chatID) {
+			return m, nil
+		}
 		m.mu.Lock()
+		if msg.toolMessage {
+			m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, msg.content, time.Now())
+			m.refreshTranscriptViewport()
+			m.viewVersion++
+			m.mu.Unlock()
+			return m, nil
+		}
 		// If the runtime event stream is still expected to produce the final,
 		// defer the outbound-based finalization by 100ms so the UI preserves
 		// the richer agent_end path.
@@ -67,6 +77,9 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case runtimeEventMsg:
+		if msg.ev.SessionID != "" && msg.ev.SessionID != m.sessionKey {
+			return m, nil
+		}
 		m.mu.Lock()
 		if m.reduceRuntimeEvent(msg.ev) {
 			m.refreshTranscriptViewport()
@@ -145,13 +158,7 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, cmd
 			}
 		case tea.KeyEnter:
-			if m.waiting {
-				return m, nil
-			}
 			return m.handleEnter()
-		}
-		if m.waiting {
-			return m, nil
 		}
 	}
 	var cmd tea.Cmd

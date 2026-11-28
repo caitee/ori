@@ -2,7 +2,9 @@ package tool
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -108,18 +110,6 @@ func TestValidateParamsRange(t *testing.T) {
 
 // --- registry ---
 
-type fakeLegacy struct {
-	name string
-	fn   func(ctx context.Context, p map[string]any) (any, error)
-}
-
-func (f *fakeLegacy) Name() string               { return f.name }
-func (f *fakeLegacy) Description() string        { return "fake " + f.name }
-func (f *fakeLegacy) Parameters() map[string]any { return map[string]any{"type": "object"} }
-func (f *fakeLegacy) Execute(ctx context.Context, p map[string]any) (any, error) {
-	return f.fn(ctx, p)
-}
-
 func TestRegistryConcurrency(t *testing.T) {
 	r := NewRegistry()
 	var wg sync.WaitGroup
@@ -128,10 +118,7 @@ func TestRegistryConcurrency(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			name := "t" + string(rune('a'+i%26))
-			r.Register(FromLegacy(&fakeLegacy{
-				name: name,
-				fn:   func(ctx context.Context, p map[string]any) (any, error) { return "ok", nil },
-			}, ""))
+			r.Register(&syntheticTool{name: name})
 		}(i)
 	}
 	wg.Wait()
@@ -181,21 +168,15 @@ func TestRegistryExecuteMissingTool(t *testing.T) {
 	}
 }
 
-func TestLegacyAdapterPassesErrors(t *testing.T) {
-	adapter := FromLegacy(&fakeLegacy{
-		name: "fail",
-		fn: func(ctx context.Context, p map[string]any) (any, error) {
-			return nil, errors.New("boom")
-		},
-	}, "")
-	_, err := adapter.Execute(context.Background(), "id", nil, nil)
-	if err == nil || err.Error() != "boom" {
-		t.Fatalf("unexpected err: %v", err)
+func TestRegistryPreservesExecutionError(t *testing.T) {
+	failure := errors.New("boom")
+	reg := NewRegistry()
+	reg.Register(&syntheticTool{name: "fail", exec: func(map[string]any) (*Result, error) { return nil, failure }})
+	if _, err := reg.Execute(t.Context(), "fail", "id", nil, nil); !errors.Is(err, failure) {
+		t.Fatalf("got %v, want %v", err, failure)
 	}
 }
 
-// syntheticTool is a minimal AgentTool used by registry tests without the
-// adapter layer.
 type syntheticTool struct {
 	name   string
 	params map[string]any
@@ -212,4 +193,71 @@ func (s *syntheticTool) PrepareArguments(r map[string]any) (map[string]any, erro
 }
 func (s *syntheticTool) Execute(ctx context.Context, id string, args map[string]any, u UpdateFn) (*Result, error) {
 	return s.exec(args)
+}
+
+func TestPrepareArgumentsPreservesJSONValues(t *testing.T) {
+	// MCP tools can publish references and unions in their argument schemas.
+	input := map[string]any{"value": 7}
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"referenced": map[string]any{"$ref": "#/$defs/value"},
+			"choice":     map[string]any{"type": []any{"string", "object"}},
+			"optional":   map[string]any{"type": []any{"string", "null"}},
+		},
+		"required": []any{"choice"},
+	}
+	raw := map[string]any{"referenced": input, "choice": input, "optional": nil}
+	prepared, err := PrepareCallArguments(&syntheticTool{params: schema}, raw)
+	if err != nil || !reflect.DeepEqual(prepared, raw) {
+		t.Fatalf("prepared = %#v, error = %v", prepared, err)
+	}
+	integer := &syntheticTool{params: map[string]any{
+		"type": "object", "properties": map[string]any{"n": map[string]any{"type": "integer"}},
+	}}
+	if _, err := PrepareCallArguments(integer, map[string]any{"n": 1.5}); err == nil {
+		t.Fatal("fractional argument was silently truncated")
+	}
+
+}
+
+func TestNullableObjectCastsNestedInteger(t *testing.T) {
+	var schema map[string]any
+	if err := json.Unmarshal([]byte(`{"type":"object","properties":{"filter":{"type":["object","null"],"properties":{"count":{"type":"integer"}}}}}`), &schema); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []any{nil, map[string]any{"count": float64(1)}, map[string]any{"count": json.Number("1e0")}} {
+		prepared, err := PrepareCallArguments(&syntheticTool{params: schema}, map[string]any{"filter": value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value == nil {
+			if prepared["filter"] != nil {
+				t.Fatalf("changed null: %v", prepared)
+			}
+		} else if got := prepared["filter"].(map[string]any)["count"]; got != 1 {
+			t.Fatalf("count = %#v (%T)", got, got)
+		}
+	}
+}
+
+func TestExactNumericBounds(t *testing.T) {
+	const id = json.Number("9007199254740993")
+	for _, typ := range []string{"integer", "number"} {
+		prop := map[string]any{"type": typ, "maximum": json.Number("9007199254740992")}
+		schema := map[string]any{"type": "object", "properties": map[string]any{"id": prop}}
+		args := map[string]any{"id": id}
+		if _, err := PrepareCallArguments(&syntheticTool{params: schema}, args); err == nil {
+			t.Fatalf("%s accepted id above maximum", typ)
+		}
+		prop["maximum"] = id
+		prepared, err := PrepareCallArguments(&syntheticTool{params: schema}, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(prepared)
+		if err != nil || string(raw) != `{"id":9007199254740993}` {
+			t.Fatalf("%s arguments = %s, %v", typ, raw, err)
+		}
+	}
 }

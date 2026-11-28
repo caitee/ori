@@ -1,17 +1,19 @@
 # Development Rules
 
+Ori is an experimental project for learning. Breaking changes are welcome whenever they improve the design, implementation, or performance. Backward compatibility is optional across the project, including configuration, stored data, APIs, and CLI behavior. Update current callers, tests, and documentation together. Add migration paths or compatibility shims only when the task explicitly calls for them.
+
 ## Project Shape
 
 Ori is a Go personal AI assistant framework. It is organized as a layered agent runtime:
 
 - `cmd/ori` and `cmd/gateway` are process entrypoints. Keep them thin: flags, config loading, TUI/HTTP wiring, and calls into `internal/app`.
-- `internal/app` owns application wiring: config, sessions, registries, channels, cron, dispatcher, subagents, and event translation for legacy channel consumers.
+- `internal/app` owns application wiring: config, sessions, registries, channels, cron, dispatcher, subagents, and runtime event fan-out.
 - `internal/runtime` owns the provider-agnostic agent loop, state, queues, typed runtime events, and hooks.
 - `internal/llm` is the canonical streaming provider abstraction: `Model`, `Context`, `Message`, `StreamEvent`, `StreamFn`, and registry.
-- `internal/tool` is the canonical tool contract and registry surface: `tool.AgentTool`, schemas, execution modes, results, and the legacy adapter.
-- `internal/providers` and `internal/tools` are legacy compatibility layers. Prefer native `internal/llm` and `internal/tool` work unless adapting existing implementations.
-- `internal/bus`, `internal/plugin`, and `internal/errors` are shared primitives. Keep them independent of runtime and app concerns.
-- `internal/channels`, `internal/cron`, `internal/session`, `internal/memory`, `internal/skills`, and `internal/config` provide integrations around the runtime.
+- `internal/tool` is the canonical tool contract and registry surface: `tool.AgentTool`, schemas, execution modes, and results.
+- `internal/llm/protocol` implements provider wire protocols. `internal/tools` contains stock implementations of `tool.AgentTool`.
+- `internal/bus` and `internal/errors` are shared primitives. Keep them independent of runtime and app concerns.
+- `internal/channels`, `internal/cron`, `internal/session`, `internal/skills`, and `internal/config` provide integrations around the runtime.
 
 Use `docs/ARCHITECTURE.md` as the source of truth for dependency direction and migration boundaries.
 
@@ -28,27 +30,24 @@ Use `docs/ARCHITECTURE.md` as the source of truth for dependency direction and m
 - Keep changes aligned with Go `1.24.2` from `go.mod`.
 - Use structured errors from `internal/errors` for inspectable subsystem failures instead of string matching.
 - Avoid package-level mutable state unless it already exists as part of a registry, service, or test fake.
-- Keep provider-specific and tool-specific behavior out of `internal/runtime`; use stream adapters, tool adapters, registries, and hooks instead.
+- Keep provider-specific and tool-specific behavior out of `internal/runtime`; use stream adapters, tool implementations, registries, and hooks instead.
 
 ## Provider Work
 
-- New provider behavior should be expressed as an `internal/llm.StreamFn`.
-- Register providers through `llm.Registry.Register(api, streamFn, sourceID)`.
-- Use `llm.FromLegacy` only as a transition path for existing `providers.LLMProvider` implementations.
-- Keep provider API quirks in provider or bridge code, not in `internal/runtime` or `internal/app`.
+- Implement providers through `llm.Provider.Stream` and register each connection with `llm.Registry.Register(connectionName, provider, sourceID)`.
+- Keep protocol-specific behavior in `internal/llm/protocol`. The runtime consumes the `llm.StreamFn` returned by `Registry.StreamFnFor`.
 - Add focused tests for stream event ordering, tool-call streaming, errors, and default-model behavior when those areas change.
 
 ## Tool Work
 
 - New tools should implement `tool.AgentTool`.
-- Use `tool.FromLegacy` only when wrapping an existing `internal/tools.Tool`.
-- Prefer registering stock tools via `internal/app/defaults.go` plugin helpers so lifecycle and config wiring stay centralized.
-- Use `ExecutionMode`, `PrepareArguments`, streaming `UpdateFn`, and `tool.Result.Terminate` instead of expanding legacy tool interfaces.
+- Prefer registering stock tools in `internal/app/defaults.go` so lifecycle and config wiring stay centralized.
+- Use `ExecutionMode`, `PrepareArguments`, streaming `UpdateFn`, and `tool.Result.Terminate`.
 - Keep filesystem, shell, web, cron, spawn, and MCP behavior in tool packages or adapters, not in the runtime loop.
 
 ## Runtime And App Boundaries
 
-- `internal/runtime` should depend only on `internal/llm`, `internal/tool`, and the standard library.
+- `internal/runtime` should depend only on `internal/llm`, `internal/tool`, `internal/errors`, and the standard library.
 - Runtime extension points are hooks: `TransformContext`, `BeforeToolCall`, `AfterToolCall`, and `ShouldStopAfter`.
 - `internal/app.Dispatcher` owns inbound routing, command handling, session history loading, and steering active runs.
 - `internal/app.SubagentManager` owns child agents and tool restrictions; avoid recursive spawn behavior.
@@ -67,7 +66,3 @@ Use `docs/ARCHITECTURE.md` as the source of truth for dependency direction and m
 ## Compatibility And Migration
 
 - Prefer extending `internal/llm` and `internal/tool` for new provider and tool work.
-- Treat `internal/providers` and `internal/tools` as legacy compatibility layers; only add code there when adapting or preserving existing implementations.
-- Do not expand legacy interfaces when the same behavior can be expressed through `internal/llm.StreamFn` or `tool.AgentTool`.
-- When migrating a legacy provider or tool, remove bridge-only logic after native parity is covered by tests.
-- Keep legacy event translation in `internal/app` until channel adapters no longer need `bus.AgentEvent`.

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 
+	"ori/internal/channels"
 	"ori/internal/config"
 
 	"github.com/spf13/cobra"
@@ -33,42 +34,20 @@ func init() {
 func runChannelsStatus(cmd *cobra.Command, args []string) {
 	cfg, err := config.Load("")
 	if err != nil {
-		cfg = &config.Config{}
+		fmt.Fprintln(cmd.ErrOrStderr(), err)
+		return
 	}
 
 	fmt.Println("Channel Status")
 	fmt.Println("==============")
 	fmt.Println()
 
-	channels := map[string]struct {
-		Name    string
-		Enabled bool
-	}{
-		"telegram": {Name: "Telegram", Enabled: false},
-		"discord":  {Name: "Discord", Enabled: false},
-		"slack":    {Name: "Slack", Enabled: false},
-		"whatsapp": {Name: "WhatsApp", Enabled: false},
-		"feishu":   {Name: "Feishu", Enabled: false},
-		"dingtalk": {Name: "DingTalk", Enabled: false},
-		"wecom":    {Name: "WeCom", Enabled: false},
-		"email":    {Name: "Email", Enabled: false},
-	}
-
-	// Check enabled channels from config
-	// Note: The actual channel enabling is determined by the config
-
-	for name, ch := range channels {
-		enabled := false
-		// Check if channel is configured in config.Channels
-		// This is a simplified check - actual implementation would check the specific channel config
-		_ = name
-		_ = cfg
-
+	for _, ch := range channels.Setups(cfg.Channels, nil) {
 		status := "✗"
-		if enabled {
+		if ch.Enabled {
 			status = "✓"
 		}
-		fmt.Printf("%s: %s\n", ch.Name, status)
+		fmt.Printf("%s: %s\n", ch.Adapter.DisplayName(), status)
 	}
 }
 

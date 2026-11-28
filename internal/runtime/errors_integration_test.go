@@ -15,9 +15,9 @@ func TestErrorPropagationToAgentState(t *testing.T) {
 	fs := &fakeStream{}
 	fs.add([]llm.StreamEvent{
 		{
-			Kind:         llm.StreamEventError,
-			StopReason:   llm.StopReasonError,
-			ErrorMessage: "API key missing for provider anthropic",
+			Kind:       llm.StreamEventError,
+			StopReason: llm.StopReasonError,
+			Err:        errors.Wrap(nil, errors.CategoryProvider, errors.SeverityError, errors.CodeProviderAPIKeyMissing, "API key missing for provider anthropic", map[string]any{"provider": "anthropic"}, false),
 		},
 	}...)
 
@@ -61,9 +61,9 @@ func TestErrorFormattingIntegration(t *testing.T) {
 	fs := &fakeStream{}
 	fs.add([]llm.StreamEvent{
 		{
-			Kind:         llm.StreamEventError,
-			StopReason:   llm.StopReasonError,
-			ErrorMessage: "API key missing for provider anthropic",
+			Kind:       llm.StreamEventError,
+			StopReason: llm.StopReasonError,
+			Err:        errors.Wrap(nil, errors.CategoryProvider, errors.SeverityError, errors.CodeProviderAPIKeyMissing, "API key missing for provider anthropic", map[string]any{"provider": "anthropic"}, false),
 		},
 	}...)
 

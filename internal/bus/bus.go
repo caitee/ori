@@ -1,8 +1,9 @@
 package bus
 
 import (
+	"context"
+	"errors"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -12,6 +13,8 @@ import (
 type MessageBus interface {
 	PublishInbound(msg InboundMessage)
 	PublishOutbound(msg OutboundMessage)
+	SendInbound(ctx context.Context, msg InboundMessage) error
+	SendOutbound(ctx context.Context, msg OutboundMessage) error
 	ConsumeInbound() <-chan InboundMessage
 	ConsumeOutbound() <-chan OutboundMessage
 	Close()
@@ -21,8 +24,8 @@ type MessageBus interface {
 type messageBus struct {
 	inbound   chan InboundMessage
 	outbound  chan OutboundMessage
-	wg        sync.WaitGroup
-	closed    atomic.Bool
+	mu        sync.RWMutex
+	done      chan struct{}
 	closeOnce sync.Once
 }
 
@@ -30,29 +33,50 @@ type messageBus struct {
 // outbound channels.
 func New(bufferSize int) MessageBus {
 	return &messageBus{
+		done:     make(chan struct{}),
 		inbound:  make(chan InboundMessage, bufferSize),
 		outbound: make(chan OutboundMessage, bufferSize),
 	}
 }
 
 func (b *messageBus) PublishInbound(msg InboundMessage) {
-	if b.closed.Load() {
-		return
-	}
-	select {
-	case b.inbound <- msg:
-	case <-time.After(time.Second):
-		// Drop on timeout. In production this should log.
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = b.SendInbound(ctx, msg)
 }
 
 func (b *messageBus) PublishOutbound(msg OutboundMessage) {
-	if b.closed.Load() {
-		return
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = b.SendOutbound(ctx, msg)
+}
+
+func (b *messageBus) SendOutbound(ctx context.Context, msg OutboundMessage) error {
+	return send(ctx, b, b.outbound, msg)
+}
+
+func (b *messageBus) SendInbound(ctx context.Context, msg InboundMessage) error {
+	return send(ctx, b, b.inbound, msg)
+}
+
+func send[T any](ctx context.Context, b *messageBus, dst chan<- T, msg T) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	select {
+	case <-b.done:
+		return errors.New("message bus closed")
+	default:
 	}
 	select {
-	case b.outbound <- msg:
-	case <-time.After(time.Second):
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.done:
+		return errors.New("message bus closed")
+	case dst <- msg:
+		return nil
 	}
 }
 
@@ -61,11 +85,10 @@ func (b *messageBus) ConsumeOutbound() <-chan OutboundMessage { return b.outboun
 
 func (b *messageBus) Close() {
 	b.closeOnce.Do(func() {
-		if b.closed.Swap(true) {
-			return
-		}
+		close(b.done)
+		b.mu.Lock()
+		defer b.mu.Unlock()
 		close(b.inbound)
 		close(b.outbound)
-		b.wg.Wait()
 	})
 }

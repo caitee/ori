@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -19,11 +20,12 @@ const (
 type StopReason string
 
 const (
-	StopReasonStop    StopReason = "stop"
-	StopReasonLength  StopReason = "length"
-	StopReasonToolUse StopReason = "toolUse"
-	StopReasonAborted StopReason = "aborted"
-	StopReasonError   StopReason = "error"
+	StopReasonStop       StopReason = "stop"
+	StopReasonLength     StopReason = "length"
+	StopReasonIncomplete StopReason = "incomplete"
+	StopReasonToolUse    StopReason = "toolUse"
+	StopReasonAborted    StopReason = "aborted"
+	StopReasonError      StopReason = "error"
 )
 
 // Usage captures token accounting reported by a provider.
@@ -69,8 +71,18 @@ type Content interface {
 	contentMarker()
 }
 
+// Citation identifies a web page or provider file cited by an answer.
+type Citation struct {
+	URL      string `json:"url,omitempty"`
+	Title    string `json:"title,omitempty"`
+	FileID   string `json:"file_id,omitempty"`
+	Filename string `json:"filename,omitempty"`
+}
+
 // TextContent is a plain-text block.
 type TextContent struct {
+	Citations []Citation `json:"citations,omitempty"`
+	Phase     string     // Optional message phase, e.g. commentary or final_answer.
 	Text      string
 	Signature string
 }
@@ -124,15 +136,17 @@ func (UserMessage) messageMarker()                {}
 
 // AssistantMessage is a turn authored by the model.
 type AssistantMessage struct {
-	Content      []Content
-	API          string
-	Provider     string
-	Model        string
-	ResponseID   string
-	Usage        Usage
-	StopReason   StopReason
-	ErrorMessage string
-	Timestamp    time.Time
+	Content          []Content
+	API              string
+	Provider         string
+	Model            string
+	ResponseID       string
+	ProviderState    json.RawMessage // Opaque continuation data owned by the originating adapter.
+	IncompleteReason string
+	Usage            Usage
+	StopReason       StopReason
+	ErrorMessage     string
+	Timestamp        time.Time
 }
 
 func (m AssistantMessage) MessageRole() Role           { return RoleAssistant }
@@ -199,6 +213,7 @@ const (
 	StreamEventThinkingEnd   StreamEventKind = "thinking_end"
 	StreamEventToolCallStart StreamEventKind = "toolcall_start"
 	StreamEventToolCallDelta StreamEventKind = "toolcall_delta"
+	StreamEventProviderTool  StreamEventKind = "provider_tool"
 	StreamEventToolCallEnd   StreamEventKind = "toolcall_end"
 	StreamEventDone          StreamEventKind = "done"
 	StreamEventError         StreamEventKind = "error"
@@ -218,7 +233,8 @@ type StreamEvent struct {
 	Thinking string
 
 	// toolcall_end carries the fully parsed tool call.
-	ToolCall *ToolCallContent
+	ToolCall     *ToolCallContent
+	ProviderTool *ProviderToolUpdate
 
 	// Every event carries a pointer to the in-progress assistant message so
 	// consumers can render partial state without accumulating deltas manually.
@@ -227,9 +243,19 @@ type StreamEvent struct {
 	// done / error carry the final assistant message.
 	Message *AssistantMessage
 
+	// Err retains the inspectable cause for a terminal error event.
+	Err error `json:"-"`
+
 	// done / error carry a stop reason; error additionally populates ErrorMessage.
 	StopReason   StopReason
 	ErrorMessage string
+}
+
+// ProviderToolUpdate reports progress for work executed by the provider.
+type ProviderToolUpdate struct {
+	ID     string
+	Name   string
+	Status string
 }
 
 // EventStream is the channel of stream events delivered by a provider.
@@ -242,8 +268,7 @@ type EventStream <-chan StreamEvent
 // be encoded as a terminal StreamEventError followed by channel close.
 type StreamFn func(ctx context.Context, model Model, c Context, opts StreamOptions) EventStream
 
-// Provider is what a concrete provider implementation registers under an API
-// name. StreamFn is required; additional capabilities can be added later.
+// Provider streams model responses for a named connection.
 type Provider interface {
 	Stream(ctx context.Context, model Model, c Context, opts StreamOptions) EventStream
 }

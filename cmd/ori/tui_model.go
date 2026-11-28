@@ -36,8 +36,9 @@ type interactiveModel struct {
 	outboundCh    <-chan bus.OutboundMessage
 	unsubRuntime  func()
 
-	active bool
-	status string // current agent status
+	pendingPrompts []submittedPrompt
+	active         bool
+	status         string // current agent status
 
 	transcript       transcript
 	nextTranscriptID int
@@ -96,11 +97,18 @@ type runtimeEventMsg struct {
 	ev runtime.Event
 }
 
+type submittedPrompt struct {
+	input, display string
+	shown          bool
+}
+
 type responseMsg struct {
-	content         string
-	reasoning       string
-	agentEventFinal bool
-	fallback        bool
+	chatID, sessionKey string
+	toolMessage        bool
+	content            string
+	reasoning          string
+	agentEventFinal    bool
+	fallback           bool
 }
 
 // newInteractiveModel constructs the TUI model and subscribes to the
@@ -181,6 +189,7 @@ func (m *interactiveModel) pump() {
 			}
 			if m.program != nil {
 				m.program.Send(responseMsg{
+					chatID: resp.ChatID, sessionKey: resp.SessionKey, toolMessage: resp.Metadata[bus.OutboundMetadataToolMessage] == true,
 					content:         resp.Content,
 					reasoning:       resp.Reasoning,
 					agentEventFinal: outboundFromAgentEventFinal(resp),

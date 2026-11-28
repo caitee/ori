@@ -40,9 +40,9 @@ func TestFormatUserMessageForToolExecutionTimeout(t *testing.T) {
 }
 
 func TestFormatUserMessageFallsBackToStructuredMessage(t *testing.T) {
-	err := Wrap(stderrors.New("boom"), CategoryPlugin, SeverityError, CodePluginLoadFailed, "plugin failed to load", nil, false)
+	err := Wrap(stderrors.New("boom"), CategoryRuntime, SeverityError, CodeRuntimeInternalError, "unable to start a turn", nil, false)
 	msg := FormatUserMessage(err)
-	if msg != "plugin failed to load" {
+	if msg != "unable to start a turn" {
 		t.Fatalf("FormatUserMessage() = %q", msg)
 	}
 }

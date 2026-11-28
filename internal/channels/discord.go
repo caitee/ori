@@ -4,22 +4,18 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"sync"
 	"time"
 
 	"ori/internal/bus"
+	"ori/internal/config"
 
 	"github.com/gorilla/websocket"
 )
 
-type DiscordConfig struct {
-	Token     string
-	GuildID   string
-	AllowFrom []string
-}
-
 type DiscordChannel struct {
-	config  DiscordConfig
+	config  config.DiscordConfig
 	bus     bus.MessageBus
 	gateway *websocket.Conn
 	running bool
@@ -34,7 +30,7 @@ type discordSession struct {
 	Endpoint string `json:"endpoint"`
 }
 
-func NewDiscordChannel(config DiscordConfig, bus bus.MessageBus) *DiscordChannel {
+func NewDiscordChannel(config config.DiscordConfig, bus bus.MessageBus) *DiscordChannel {
 	return &DiscordChannel{
 		config: config,
 		bus:    bus,
@@ -67,9 +63,8 @@ func (c *DiscordChannel) Stop(ctx context.Context) error {
 	return nil
 }
 
-func (c *DiscordChannel) Send(msg bus.OutboundMessage) error {
-	// Implementation would send via Discord API
-	return nil
+func (c *DiscordChannel) Send(ctx context.Context, msg bus.OutboundMessage) error {
+	return postMessage(ctx, "https://discord.com/api/v10/channels/"+url.PathEscape(msg.ChatID)+"/messages", "Bot "+c.config.Token, map[string]string{"content": msg.Content})
 }
 
 func (c *DiscordChannel) connectGateway(ctx context.Context) {

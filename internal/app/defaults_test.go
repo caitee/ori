@@ -2,137 +2,62 @@ package app_test
 
 import (
 	"context"
-	"encoding/json"
-	"os"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
-	"reflect"
+	"strings"
 	"testing"
 
 	"ori/internal/app"
 	"ori/internal/config"
-	"ori/internal/tool"
-	legacytools "ori/internal/tools"
+	"ori/internal/llm"
+	"ori/internal/llm/protocol"
+	"ori/internal/tools/mcp"
 )
 
-// TestProviderPluginsRegisterDirectlyToLLMRegistry verifies that provider
-// plugins register directly to llm.Registry instead of going through the
-// legacy providers.Registry bridge.
-func TestProviderPluginsRegisterDirectlyToLLMRegistry(t *testing.T) {
-	tests := []struct {
-		name     string
-		envKey   string
-		envValue string
-		provider string
-	}{
-		{
-			name:     "openai",
-			envKey:   "OPENAI_API_KEY",
-			envValue: "test-key-openai",
-			provider: "openai",
-		},
-		{
-			name:     "anthropic",
-			envKey:   "ANTHROPIC_API_KEY",
-			envValue: "test-key-anthropic",
-			provider: "anthropic",
-		},
-		{
-			name:     "minimax",
-			envKey:   "MINIMAX_API_KEY",
-			envValue: "test-key-minimax",
-			provider: "minimax",
-		},
-		{
-			name:     "azure",
-			envKey:   "AZURE_API_KEY",
-			envValue: "test-key-azure",
-			provider: "azure",
-		},
-		{
-			name:     "openrouter",
-			envKey:   "OPENROUTER_API_KEY",
-			envValue: "test-key-openrouter",
-			provider: "openrouter",
-		},
-	}
-
-	for _, tt := range tests {
+func TestProvidersRegisterDirectlyToLLMRegistry(t *testing.T) {
+	for _, tt := range []struct{ name, key, api string }{
+		{"openai", "OPENAI_API_KEY", protocol.Chat},
+		{"anthropic", "ANTHROPIC_API_KEY", protocol.Anthropic},
+		{"openrouter", "OPENROUTER_API_KEY", protocol.Chat},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			// Set up environment
-			oldVal := os.Getenv(tt.envKey)
-			os.Setenv(tt.envKey, tt.envValue)
-			defer func() {
-				if oldVal == "" {
-					os.Unsetenv(tt.envKey)
-				} else {
-					os.Setenv(tt.envKey, oldVal)
-				}
-			}()
-
-			// Create app with minimal config
-			cfg := &config.Config{
-				Agents: config.AgentDefaults{
-					Provider: tt.provider,
-					Model:    "test-model",
-				},
-				Providers: config.ProvidersConfig{
-					OpenAI:     map[string]any{"api_key": tt.envValue},
-					Anthropic:  map[string]any{"api_key": tt.envValue},
-					Minimax:    map[string]any{"api_key": tt.envValue},
-					Azure:      map[string]any{"api_key": tt.envValue, "api_base": "https://test.openai.azure.com"},
-					OpenRouter: map[string]any{"api_key": tt.envValue},
-				},
-			}
-			a, err := app.New(cfg)
+			t.Setenv(tt.key, "test-key")
+			a, err := app.New(&config.Config{Agents: config.AgentDefaults{Workspace: t.TempDir()}})
 			if err != nil {
-				t.Fatalf("New: %v", err)
+				t.Fatal(err)
 			}
-
-			// Initialize plugins
-			ctx := context.Background()
-			if err := a.PluginRegistry.InitAll(ctx, a); err != nil {
-				t.Fatalf("InitAll: %v", err)
-			}
-
-			// Verify provider is registered in llm.Registry
-			p, err := a.LLMRegistry.Get(tt.provider)
+			defer a.Stop()
+			provider, err := a.LLMRegistry.Get(tt.name)
 			if err != nil {
-				t.Fatalf("LLMRegistry.Get(%q): %v", tt.provider, err)
+				t.Fatal(err)
 			}
-			if p == nil {
-				t.Fatalf("expected provider, got nil")
-			}
-
-			// Verify provider is NOT in legacy registry
-			// (it should only be in llm.Registry now)
-			names := a.LegacyProviderRegistry.List()
-			for _, name := range names {
-				if name == tt.provider {
-					t.Errorf("provider %q should not be in LegacyProviderRegistry", tt.provider)
-				}
+			client, ok := provider.(*protocol.Client)
+			if !ok || client.API() != tt.api {
+				t.Fatalf("registered %T for %s, want a %s client", provider, tt.name, tt.api)
 			}
 		})
 	}
 }
 
-func TestMCPPluginRegistersProxyAndCachedDirectTools(t *testing.T) {
-	ctx := context.Background()
+func TestMCPRegistersProxyAndCachedDirectTools(t *testing.T) {
+
 	tmp := t.TempDir()
 	cachePath := filepath.Join(tmp, "mcp-cache.json")
-	serverCfg := legacytools.MCPServerConfig{
+	serverCfg := mcp.MCPServerConfig{
 		Name:      "alpha",
 		Command:   "server",
 		Enabled:   true,
-		Lifecycle: legacytools.MCPLifecycleLazy,
+		Lifecycle: mcp.MCPLifecycleLazy,
 		Env:       map[string]string{},
 		Headers:   map[string]string{},
 	}
-	cache := legacytools.MCPMetadataCache{
-		Version: 1,
-		Servers: map[string]legacytools.MCPServerMetadata{
+	cache := mcp.MCPMetadataCache{
+		Servers: map[string]mcp.MCPServerMetadata{
 			"alpha": {
-				ConfigHash: legacytools.HashMCPServerConfig(serverCfg),
-				Tools: []legacytools.MCPToolMeta{{
+				ConfigHash: mcp.HashMCPServerConfig(serverCfg),
+				Tools: []mcp.MCPToolMeta{{
 					Name:        "echo",
 					Description: "echo input",
 					InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
@@ -140,12 +65,8 @@ func TestMCPPluginRegistersProxyAndCachedDirectTools(t *testing.T) {
 			},
 		},
 	}
-	data, err := json.Marshal(cache)
-	if err != nil {
-		t.Fatalf("Marshal cache: %v", err)
-	}
-	if err := os.WriteFile(cachePath, data, 0o600); err != nil {
-		t.Fatalf("WriteFile cache: %v", err)
+	if err := cache.Save(cachePath); err != nil {
+		t.Fatal(err)
 	}
 
 	cfg := &config.Config{
@@ -172,10 +93,7 @@ func TestMCPPluginRegistersProxyAndCachedDirectTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if err := a.PluginRegistry.InitAll(ctx, a); err != nil {
-		t.Fatalf("InitAll: %v", err)
-	}
-	defer a.PluginRegistry.CloseAll()
+	defer a.Stop()
 
 	if !a.ToolRegistry.Has("mcp") {
 		t.Fatalf("expected mcp proxy tool to be registered")
@@ -185,11 +103,19 @@ func TestMCPPluginRegistersProxyAndCachedDirectTools(t *testing.T) {
 	}
 }
 
-func TestWebPluginUsesConfiguredSearchConfig(t *testing.T) {
+func TestWebToolUsesConfiguredSearchConfig(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
 	t.Setenv("USERPROFILE", tmp)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/search" || r.URL.Query().Get("q") != "fixture" {
+			t.Errorf("unexpected search request %s", r.URL)
+		}
+		fmt.Fprint(w, `{"results":[{"title":"included","url":"https://example.test/a"},{"title":"excluded","url":"https://example.test/b"}]}`)
+	}))
+	defer server.Close()
 
 	cfg := &config.Config{
 		Agents: config.AgentDefaults{
@@ -201,7 +127,7 @@ func TestWebPluginUsesConfiguredSearchConfig(t *testing.T) {
 			Web: config.WebConfig{
 				SearchProvider:   "searxng",
 				SearchAPIKey:     "search-secret",
-				SearchBaseURL:    "https://search.example.test",
+				SearchBaseURL:    server.URL,
 				SearchMaxResults: 1,
 			},
 		},
@@ -210,34 +136,17 @@ func TestWebPluginUsesConfiguredSearchConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if err := a.PluginRegistry.InitAll(ctx, a); err != nil {
-		t.Fatalf("InitAll: %v", err)
-	}
-	defer a.PluginRegistry.CloseAll()
+	defer a.Stop()
 
-	webTool, ok := a.ToolRegistry.Get("web")
-	if !ok {
-		t.Fatalf("expected web tool to be registered")
+	result, err := a.ToolRegistry.Execute(ctx, "web", "search-1", map[string]any{"action": "search", "query": "fixture"}, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	legacy, ok := tool.UnwrapLegacy(webTool)
-	if !ok {
-		t.Fatalf("web tool should wrap a legacy implementation")
+	if len(result.Content) != 1 {
+		t.Fatalf("unexpected web result: %+v", result)
 	}
-	searchConfig := reflect.ValueOf(legacy).Elem().FieldByName("searchConfig")
-	if searchConfig.IsNil() {
-		t.Fatalf("expected configured web search config")
-	}
-	cfgValue := searchConfig.Elem()
-	if got := cfgValue.FieldByName("Provider").String(); got != "searxng" {
-		t.Fatalf("Provider = %q; want searxng", got)
-	}
-	if got := cfgValue.FieldByName("APIKey").String(); got != "search-secret" {
-		t.Fatalf("APIKey = %q; want search-secret", got)
-	}
-	if got := cfgValue.FieldByName("BaseURL").String(); got != "https://search.example.test" {
-		t.Fatalf("BaseURL = %q; want https://search.example.test", got)
-	}
-	if got := cfgValue.FieldByName("MaxResults").Int(); got != 1 {
-		t.Fatalf("MaxResults = %d; want 1", got)
+	part, ok := result.Content[0].(llm.TextContent)
+	if !ok || !strings.Contains(part.Text, "included") || strings.Contains(part.Text, "excluded") {
+		t.Fatalf("unexpected search content: %+v", part)
 	}
 }

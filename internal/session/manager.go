@@ -3,7 +3,9 @@ package session
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ori/internal/jsonutil"
 )
 
 // SessionStore defines session persistence interface.
@@ -21,290 +25,225 @@ import (
 // compaction, or explicit flushes — but on hot paths prefer AppendMessage,
 // which appends a single JSONL line.
 type SessionStore interface {
-	GetOrCreate(key string) *Session
+	// GetOrCreate returns an independent snapshot, creating a persisted empty session if needed.
+	GetOrCreate(key string) (*Session, error)
 	Save(session *Session) error
-	// AppendMessage appends a single message entry to the session file
-	// without rewriting existing content. The implementation must ensure
-	// the metadata header exists (lazily writing it, plus any buffered
-	// messages, on the first append to a fresh session). It does not
-	// modify session.Messages in memory — callers should append to the
-	// in-memory slice themselves before calling this.
-	AppendMessage(session *Session, msg Message) error
+	// AppendMessage commits one row to disk.
+	AppendMessage(key string, msg Message) error
+	// Reset clears the transcript while preserving session metadata.
+	Reset(key string) error
 	List() []SessionInfo
-	Invalidate(key string)
 }
 
 // fileSessionStore implements SessionStore with JSONL persistence
 type fileSessionStore struct {
-	sessionsDir       string
-	legacySessionsDir string
-	sessions          map[string]*Session
-	mu                sync.RWMutex
+	sessionsDir string
+	mu          sync.RWMutex
 }
 
 // NewFileSessionStore creates a new file-based session store
 func NewFileSessionStore(sessionsDir string) (SessionStore, error) {
-	return NewFileSessionStoreWithLegacy(sessionsDir, "")
-}
-
-// NewFileSessionStoreWithLegacy creates a session store with legacy migration support
-func NewFileSessionStoreWithLegacy(sessionsDir, legacySessionsDir string) (SessionStore, error) {
 	if err := os.MkdirAll(sessionsDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create sessions dir: %w", err)
 	}
-	return &fileSessionStore{
-		sessionsDir:       sessionsDir,
-		legacySessionsDir: legacySessionsDir,
-		sessions:          make(map[string]*Session),
-	}, nil
+	return &fileSessionStore{sessionsDir: sessionsDir}, nil
 }
 
 func (s *fileSessionStore) sessionFile(key string) string {
-	// Escape key for filesystem safety
-	safeKey := filepath.Base(key)
-	return filepath.Join(s.sessionsDir, safeKey+".jsonl")
+	// Fixed-width lowercase names also distinguish keys on case-insensitive filesystems.
+	return filepath.Join(s.sessionsDir, fmt.Sprintf("%x.jsonl", sha256.Sum256([]byte(key))))
 }
 
-func (s *fileSessionStore) GetOrCreate(key string) *Session {
+func newSession(key string) *Session {
+	now := time.Now()
+	return &Session{Key: key, Messages: []Message{}, CreatedAt: now, UpdatedAt: now, Metadata: make(map[string]any)}
+}
+
+func (s *fileSessionStore) GetOrCreate(key string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	var session *Session
-	if existing, ok := s.sessions[key]; ok {
-		return existing
+	var messages []Message
+	sess, err := s.read(key, func(msg Message) { messages = append(messages, msg) })
+	if err == nil {
+		sess.Messages = messages
+		return sess, nil
 	}
-
-	// Try to load from disk
-	session = s.loadSession(key)
-	if session == nil {
-		session = &Session{
-			Key:       key,
-			Messages:  []Message{},
-			CreatedAt: time.Now(),
-			UpdatedAt: time.Now(),
-			Metadata:  make(map[string]any),
-		}
+	if !os.IsNotExist(err) {
+		return nil, err
 	}
-	s.sessions[key] = session
-	return session
+	sess = newSession(key)
+	if err := s.replaceLocked(sess); err != nil {
+		return nil, err
+	}
+	return sess, nil
 }
 
-func (s *fileSessionStore) loadSession(key string) *Session {
-	filePath := s.sessionFile(key)
-
-	// Check if file exists, if not try legacy path
-	if _, err := os.Stat(filePath); os.IsNotExist(err) && s.legacySessionsDir != "" {
-		legacyPath := s.legacySessionFile(key)
-		if _, err := os.Stat(legacyPath); err == nil {
-			// Migrate legacy session
-			if err := s.migrateLegacySession(legacyPath, filePath); err != nil {
-				slog.Warn("failed to migrate legacy session", "key", key, "error", err)
-			} else {
-				slog.Info("migrated session from legacy path", "key", key)
-			}
-		}
+func (s *fileSessionStore) read(key string, visit func(Message)) (*Session, error) {
+	sess, err := scanSessionFile(s.sessionFile(key), visit)
+	if err == nil && sess.Key != key {
+		return nil, fmt.Errorf("session metadata key %q does not match requested key %q", sess.Key, key)
 	}
-
-	session, err := readSessionFile(filePath)
-	if err != nil {
-		return nil
-	}
-	return session
+	return sess, err
 }
 
-func readSessionFile(filePath string) (*Session, error) {
-	file, err := os.Open(filePath)
+type sessionHeader struct {
+	Type      string         `json:"_type"`
+	Key       string         `json:"key"`
+	CreatedAt time.Time      `json:"created_at"`
+	UpdatedAt time.Time      `json:"updated_at"`
+	Metadata  map[string]any `json:"metadata"`
+}
+
+// scanSessionFile reads the metadata, then streams each message to visit.
+// A nil visitor reads only metadata, as needed when resetting a session.
+func scanSessionFile(path string, visit func(Message)) (*Session, error) {
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-
 	reader := bufio.NewReader(file)
-	var session Session
-	session.Metadata = make(map[string]any)
-
+	line, err := reader.ReadBytes('\n')
+	if err != nil {
+		return nil, fmt.Errorf("read session header: %w", err)
+	}
+	var header sessionHeader
+	if err := jsonutil.Unmarshal(line, &header); err != nil {
+		return nil, fmt.Errorf("decode session header: %w", err)
+	}
+	if header.Type != "metadata" {
+		return nil, fmt.Errorf("missing session metadata in %q", path)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	// Appending a message updates the file without rewriting the header.
+	if modified := info.ModTime(); modified.After(header.UpdatedAt) {
+		header.UpdatedAt = modified
+	}
+	if header.Metadata == nil {
+		header.Metadata = make(map[string]any)
+	}
+	sess := &Session{Key: header.Key, CreatedAt: header.CreatedAt, UpdatedAt: header.UpdatedAt, Metadata: header.Metadata}
+	if visit == nil {
+		return sess, nil
+	}
 	for {
 		line, readErr := reader.ReadBytes('\n')
-		if len(bytes.TrimSpace(line)) == 0 {
-			if readErr == io.EOF {
-				break
-			}
-			if readErr != nil {
-				return nil, readErr
-			}
-			continue
-		}
-		var data map[string]any
-		if err := json.Unmarshal(line, &data); err != nil {
-			slog.Warn("failed to unmarshal session line", "error", err)
-		} else if data["_type"] == "metadata" {
-			if v, ok := data["created_at"].(string); ok {
-				if t, err := time.Parse(time.RFC3339, v); err == nil {
-					session.CreatedAt = t
-				}
-			}
-			if v, ok := data["updated_at"].(string); ok {
-				if t, err := time.Parse(time.RFC3339, v); err == nil {
-					session.UpdatedAt = t
-				}
-			}
-			if v, ok := data["key"].(string); ok {
-				session.Key = v
-			}
-			if v, ok := data["last_consolidated"].(float64); ok {
-				session.LastConsolidated = int(v)
-			}
-			if v, ok := data["metadata"].(map[string]any); ok {
-				session.Metadata = v
-			}
-		} else {
+		if len(bytes.TrimSpace(line)) > 0 {
 			var msg Message
-			if content, ok := data["content"].(string); ok {
-				msg.Content = content
-			} else if contentArr, ok := data["content"].([]any); ok {
-				msg.Content = contentArr
+			if err := jsonutil.Unmarshal(line, &msg); err != nil {
+				slog.Warn("failed to unmarshal session line", "path", path, "error", err)
+			} else {
+				visit(msg)
 			}
-			if role, ok := data["role"].(string); ok {
-				msg.Role = role
-			}
-			if v, ok := data["tool_call_id"].(string); ok {
-				msg.ToolCallID = v
-			}
-			if v, ok := data["name"].(string); ok {
-				msg.Name = v
-			}
-			if v, ok := data["stop_reason"].(string); ok {
-				msg.StopReason = v
-			}
-			if toolCallsRaw, ok := data["tool_calls"].([]any); ok {
-				for _, tcRaw := range toolCallsRaw {
-					if tcMap, ok := tcRaw.(map[string]any); ok {
-						tc := ToolCall{}
-						if id, ok := tcMap["id"].(string); ok {
-							tc.ID = id
-						}
-						if name, ok := tcMap["name"].(string); ok {
-							tc.Name = name
-						}
-						if args, ok := tcMap["arguments"].(map[string]any); ok {
-							tc.Arguments = args
-						}
-						msg.ToolCalls = append(msg.ToolCalls, tc)
-					}
-				}
-			}
-			session.Messages = append(session.Messages, msg)
 		}
 		if readErr == io.EOF {
-			break
+			return sess, nil
 		}
 		if readErr != nil {
 			return nil, readErr
 		}
 	}
-
-	return &session, nil
-}
-
-// legacySessionFile returns the legacy session file path for a key
-func (s *fileSessionStore) legacySessionFile(key string) string {
-	safeKey := filepath.Base(key)
-	return filepath.Join(s.legacySessionsDir, safeKey+".jsonl")
-}
-
-// migrateLegacySession moves a legacy session file to the new location
-func (s *fileSessionStore) migrateLegacySession(legacyPath, newPath string) error {
-	// Ensure the new directory exists
-	if err := os.MkdirAll(filepath.Dir(newPath), 0755); err != nil {
-		return fmt.Errorf("failed to create sessions dir: %w", err)
-	}
-	// Read legacy file content
-	data, err := os.ReadFile(legacyPath)
-	if err != nil {
-		return fmt.Errorf("failed to read legacy file: %w", err)
-	}
-	// Write to new location
-	if err := os.WriteFile(newPath, data, 0644); err != nil {
-		return fmt.Errorf("failed to write new session file: %w", err)
-	}
-	// Remove legacy file
-	if err := os.Remove(legacyPath); err != nil {
-		slog.Warn("failed to remove legacy session file", "path", legacyPath, "error", err)
-	}
-	return nil
 }
 
 func (s *fileSessionStore) Save(session *Session) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.saveLocked(session)
+	next := *session
+	next.UpdatedAt = time.Now()
+	return s.replaceLocked(&next)
 }
 
-// saveLocked rewrites the entire session file. Caller must hold s.mu.
-func (s *fileSessionStore) saveLocked(session *Session) error {
-	session.UpdatedAt = time.Now()
-	filePath := s.sessionFile(session.Key)
-
-	file, err := os.Create(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to create session file: %w", err)
-	}
-	defer file.Close()
-
-	if err := writeMetadataLine(file, session); err != nil {
+func (s *fileSessionStore) Reset(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, err := s.read(key, nil)
+	if os.IsNotExist(err) {
+		sess = newSession(key)
+	} else if err != nil {
 		return err
 	}
+	sess.Messages = nil
+	sess.UpdatedAt = time.Now()
+	return s.replaceLocked(sess)
+}
 
-	// Write messages
-	for _, msg := range session.Messages {
-		if err := writeMessageLine(file, msg); err != nil {
+// replaceLocked publishes a complete JSONL file by same-directory rename.
+func (s *fileSessionStore) replaceLocked(sess *Session) error {
+	file, err := os.CreateTemp(s.sessionsDir, ".session-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	w := bufio.NewWriter(file)
+	err = writeMetadataLine(w, sess)
+	for _, msg := range sess.Messages {
+		if err != nil {
+			break
+		}
+		err = writeMessageLine(w, msg)
+	}
+	if err == nil {
+		err = w.Flush()
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), s.sessionFile(sess.Key))
+}
+
+func (s *fileSessionStore) AppendMessage(key string, msg Message) error {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	file, err := os.OpenFile(s.sessionFile(key), os.O_RDWR|os.O_APPEND, 0600)
+	if os.IsNotExist(err) {
+		sess := newSession(key)
+		sess.Messages = []Message{msg}
+		return s.replaceLocked(sess)
+	}
+	if err != nil {
+		return err
+	}
+	return errors.Join(appendLine(file, data), file.Close())
+}
+
+func appendLine(file *os.File, data []byte) error {
+	size, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	if size > 0 {
+		var last [1]byte
+		if _, err := file.ReadAt(last[:], size-1); err != nil {
 			return err
 		}
+		// Isolate any incomplete final record left by an interrupted writer.
+		if last[0] != '\n' {
+			data = append([]byte{'\n'}, data...)
+		}
+	}
+	if _, err = file.Write(append(data, '\n')); err == nil {
+		err = file.Sync()
+	}
+	if err != nil {
+		return errors.Join(err, file.Truncate(size))
 	}
 	return nil
 }
 
-// AppendMessage writes one message entry to the end of the session file. On
-// the very first append to a fresh session the metadata header + any already-
-// in-memory messages are flushed first, matching pi-mono's "buffer until the
-// first assistant arrives" semantics.
-func (s *fileSessionStore) AppendMessage(session *Session, msg Message) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	session.UpdatedAt = time.Now()
-	filePath := s.sessionFile(session.Key)
-
-	// If the file doesn't exist yet, fall through to a full rewrite. This
-	// handles the first write of a new session (ensuring header + any
-	// queued messages are on disk atomically) as well as recovery from a
-	// file that was externally deleted. Note: session.Messages is expected
-	// to already include `msg` — callers append to the in-memory slice
-	// before calling AppendMessage, so saveLocked writes the complete
-	// current state and is consistent with the append contract.
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		return s.saveLocked(session)
-	} else if err != nil {
-		return fmt.Errorf("stat session file: %w", err)
-	}
-
-	file, err := os.OpenFile(filePath, os.O_APPEND|os.O_WRONLY, 0644)
-	if err != nil {
-		return fmt.Errorf("open session file for append: %w", err)
-	}
-	defer file.Close()
-
-	return writeMessageLine(file, msg)
-}
-
 func writeMetadataLine(w io.Writer, session *Session) error {
-	meta := map[string]any{
-		"_type":             "metadata",
-		"key":               session.Key,
-		"created_at":        session.CreatedAt.Format(time.RFC3339),
-		"updated_at":        session.UpdatedAt.Format(time.RFC3339),
-		"last_consolidated": session.LastConsolidated,
-		"metadata":          session.Metadata,
+	meta := sessionHeader{
+		Type: "metadata", Key: session.Key, CreatedAt: session.CreatedAt,
+		UpdatedAt: session.UpdatedAt, Metadata: session.Metadata,
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
@@ -337,26 +276,32 @@ func (s *fileSessionStore) List() []SessionInfo {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	infosByKey := map[string]SessionInfo{}
-	paths, err := filepath.Glob(filepath.Join(s.sessionsDir, "*.jsonl"))
-	if err == nil {
-		for _, path := range paths {
-			session, err := readSessionFile(path)
-			if err != nil {
-				slog.Warn("failed to read session for listing", "path", path, "error", err)
-				continue
-			}
-			info := sessionInfo(session, sessionKeyFromPath(path))
-			infosByKey[info.Key] = info
+	var infos []SessionInfo
+	files, err := os.ReadDir(s.sessionsDir)
+	if err != nil {
+		slog.Warn("failed to list sessions", "error", err)
+		return nil
+	}
+	for _, file := range files {
+		if file.IsDir() || filepath.Ext(file.Name()) != ".jsonl" {
+			continue
 		}
-	}
-
-	for key, session := range s.sessions {
-		infosByKey[key] = sessionInfo(session, key)
-	}
-	infos := make([]SessionInfo, 0, len(infosByKey))
-	for _, info := range infosByKey {
-		infos = append(infos, info)
+		path := filepath.Join(s.sessionsDir, file.Name())
+		var info SessionInfo
+		sess, err := scanSessionFile(path, func(msg Message) {
+			info.MessageCount++
+			if msg.Role == "user" {
+				info.LastMessagePreview = compactPreview(msg.Content.Text(), 120)
+			}
+		})
+		if err != nil {
+			slog.Warn("failed to read session for listing", "path", path, "error", err)
+			continue
+		}
+		if path == s.sessionFile(sess.Key) {
+			info.Key, info.CreatedAt, info.UpdatedAt = sess.Key, sess.CreatedAt, sess.UpdatedAt
+			infos = append(infos, info)
+		}
 	}
 	sort.SliceStable(infos, func(i, j int) bool {
 		if !infos[i].UpdatedAt.Equal(infos[j].UpdatedAt) {
@@ -365,68 +310,6 @@ func (s *fileSessionStore) List() []SessionInfo {
 		return infos[i].Key < infos[j].Key
 	})
 	return infos
-}
-
-func sessionInfo(session *Session, fallbackKey string) SessionInfo {
-	if session == nil {
-		return SessionInfo{Key: fallbackKey}
-	}
-	key := session.Key
-	if key == "" {
-		key = fallbackKey
-	}
-	createdAt := session.CreatedAt
-	updatedAt := session.UpdatedAt
-	if updatedAt.IsZero() {
-		updatedAt = createdAt
-	}
-	if createdAt.IsZero() {
-		createdAt = updatedAt
-	}
-	return SessionInfo{
-		Key:                key,
-		CreatedAt:          createdAt,
-		UpdatedAt:          updatedAt,
-		MessageCount:       len(session.Messages),
-		LastMessagePreview: lastUserMessagePreview(session.Messages),
-	}
-}
-
-func sessionKeyFromPath(path string) string {
-	base := filepath.Base(path)
-	return strings.TrimSuffix(base, filepath.Ext(base))
-}
-
-func lastUserMessagePreview(messages []Message) string {
-	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role != "user" {
-			continue
-		}
-		return compactPreview(contentText(messages[i].Content), 120)
-	}
-	return ""
-}
-
-func contentText(content any) string {
-	switch v := content.(type) {
-	case string:
-		return v
-	case []any:
-		parts := make([]string, 0, len(v))
-		for _, item := range v {
-			switch item := item.(type) {
-			case string:
-				parts = append(parts, item)
-			case map[string]any:
-				if text, ok := item["text"].(string); ok {
-					parts = append(parts, text)
-				}
-			}
-		}
-		return strings.Join(parts, " ")
-	default:
-		return ""
-	}
 }
 
 func compactPreview(text string, maxRunes int) string {
@@ -442,10 +325,4 @@ func compactPreview(text string, maxRunes int) string {
 		return string(runes[:maxRunes])
 	}
 	return string(runes[:maxRunes-3]) + "..."
-}
-
-func (s *fileSessionStore) Invalidate(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.sessions, key)
 }

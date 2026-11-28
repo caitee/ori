@@ -3,20 +3,17 @@ package channels
 import (
 	"context"
 	"fmt"
+
 	"ori/internal/bus"
+	"ori/internal/config"
 )
 
-type FeishuConfig struct {
-	AppID     string
-	AppSecret string
-}
-
 type FeishuChannel struct {
-	config FeishuConfig
+	config config.FeishuConfig
 	bus    bus.MessageBus
 }
 
-func NewFeishuChannel(config FeishuConfig, bus bus.MessageBus) *FeishuChannel {
+func NewFeishuChannel(config config.FeishuConfig, bus bus.MessageBus) *FeishuChannel {
 	return &FeishuChannel{config: config, bus: bus}
 }
 
@@ -27,6 +24,6 @@ func (c *FeishuChannel) Start(ctx context.Context) error {
 	return nil // Not implemented
 }
 func (c *FeishuChannel) Stop(ctx context.Context) error { return nil }
-func (c *FeishuChannel) Send(msg bus.OutboundMessage) error {
+func (c *FeishuChannel) Send(ctx context.Context, msg bus.OutboundMessage) error {
 	return fmt.Errorf("not implemented")
 }

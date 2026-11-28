@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MCP 是什么？用查日程看懂它</title>
+<style>
+:root { color-scheme:light; --ink:#19382f; --green:#156044; --paper:#faf9f3; --line:#cbd3c8; --mint:#d9eacb; }
+* { box-sizing:border-box }
+body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.55 "DM Sans","PingFang SC","Microsoft YaHei",sans-serif }
+main,header,footer { width:min(1080px,90%); margin:auto }
+header,footer,.choices,.question,.strip { display:flex; align-items:center }
+header { border-bottom:1px solid var(--ink); gap:10px; padding:20px 0; font-weight:750 }
+.logo { width:25px; height:25px; background:var(--ink); border-radius:7px; display:grid; place-items:center; color:#edf6d7; font:700 20px/1 monospace }
+header a { margin-left:auto; font-size:13px }
+a { color:inherit; text-underline-offset:4px }
+.intro { display:grid; grid-template-columns:1fr 1fr; align-items:center; gap:5%; padding:40px 0 32px }
+h1,h2,p,figure { margin:0 }
+h1 { font-size:clamp(38px,5vw,68px); line-height:1.18; letter-spacing:-.055em }
+h1 b { font-family:"Arial Black","Helvetica Neue",sans-serif; font-size:1.28em; letter-spacing:-.085em }
+.intro p { font-size:clamp(16px,1.6vw,20px); line-height:1.75; max-width:26em }
+.board { border:1.5px solid var(--ink); border-radius:18px; overflow:hidden; background:#fffef9 }
+.strip { justify-content:space-between; gap:16px; padding:17px 26px; background:var(--ink); color:var(--paper) }
+h2 { font-size:20px; letter-spacing:.02em }
+.choices { gap:3px; background:#102d25; border-radius:24px; padding:3px }
+button { cursor:pointer; font:inherit }
+.choices button { border:0; color:#e0e8df; background:transparent; border-radius:22px; padding:6px 14px; font-size:14px }
+.choices button[aria-pressed=true] { background:#d9edbc; color:var(--ink); font-weight:700 }
+button:focus-visible,a:focus-visible { outline:3px solid #e68d32; outline-offset:2px }
+.question { padding:20px 28px; gap:16px }
+.who { font-size:13px; font-weight:700; border-right:1px solid var(--line); padding-right:16px; flex:none }
+.quote { font-size:clamp(18px,2.4vw,26px); font-weight:700 }
+.scene { padding:25px 8% 21px; background-color:#eaf0df; background-image:radial-gradient(#aebfa9 .8px,transparent .9px); background-size:14px 14px; border-block:1px solid var(--line) }
+.diagram { display:grid; grid-template-columns:1fr 1.18fr 1fr; align-items:start; text-align:center }
+.station { display:grid; justify-items:center; gap:9px; font-weight:700 }
+.art { position:relative; width:94px; height:77px; display:grid; place-items:center }
+.screen { width:80px; height:59px; background:#b7d4aa; border:3px solid var(--ink); border-radius:14px; box-shadow:4px 4px 0 var(--ink); display:grid; place-items:center; transform:rotate(-4deg) }
+.face { background:var(--ink); border-radius:11px; width:55px; height:30px; display:flex; gap:14px; align-items:center; justify-content:center }
+.face i { width:6px; height:11px; background:#dbedb5; border-radius:5px }
+.screen:after { content:""; position:absolute; bottom:-12px; left:14px; width:15px; height:14px; background:#b7d4aa; border-left:3px solid var(--ink); border-bottom:3px solid var(--ink); transform:skewY(-30deg) }
+.tool { width:69px; height:62px; background:#fff9e9; border:3px solid var(--ink); border-radius:7px; box-shadow:4px 4px 0 var(--ink); transform:rotate(5deg); text-align:center; overflow:hidden }
+.tool:before { display:block; content:""; height:12px; background:#edb77b; border-bottom:2px solid var(--ink) }
+.tool span { white-space:pre; font:bold 27px/42px "Courier Prime",monospace }
+.route { height:77px; display:grid; place-items:center; position:relative }
+.track { position:absolute; width:100%; height:2px; background:var(--green) }
+.track:after { content:""; position:absolute; right:0; top:-3px; width:7px; height:7px; border-right:2px solid var(--green); border-top:2px solid var(--green); transform:rotate(45deg) }
+.returning .track { transform:rotate(180deg) }
+.tag { position:relative; border-radius:25px; border:2px solid var(--ink); background:#ddf685; padding:3px 17px; font:bold 21px/1.4 monospace; letter-spacing:.06em }
+.caption { text-align:center; margin:16px auto 0; font-size:15px }
+.answer { padding:20px 28px; display:flex; align-items:center; justify-content:space-between; gap:16px }
+.answer p { margin-top:4px; font-size:18px }
+.action { background:var(--green); color:white; border:0; border-radius:30px; padding:11px 19px; font-weight:700; flex:none }
+.action:hover { background:#104d37 }
+button:active { transform:translateY(1px) }
+.note { margin:20px 0 24px; font-size:15px }
+.protocol { margin:32px 0; scroll-margin-top:16px }
+.protocol h2 { font-size:clamp(22px,3vw,32px); margin-bottom:8px }
+.protocol p { max-width:60em }
+.protocol code { overflow-wrap:anywhere }
+.exchange { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); gap:12px; margin:16px 0 }
+.packet { min-width:0; padding:18px; border:1px solid var(--line); border-radius:12px; background:#fffef9 }
+.round > h3 { margin:24px 0 0; font-size:20px }
+.packet h4 { margin:0 0 6px; font-size:17px }
+.packet h4 span { display:block; color:#506055; font-weight:500; font-size:13px }
+.reading { padding:14px 18px; margin:0 0 18px; background:#eaf0df; border-left:4px solid var(--green) }
+.reading p { margin-top:4px }
+.protocol pre { margin-bottom:0 }
+.packet p,details p { font-size:14px; line-height:1.7 }
+.protocol pre { padding:14px; font:14px/1.65 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; background:#edf1e7; border-radius:7px }
+.protocol mark { color:#743612; background:#ffe0b9; border-radius:3px }
+.protocol details { padding:12px 0; border-top:1px solid var(--line) }
+.protocol summary { cursor:pointer; font-weight:700 }
+.protocol details p { margin:8px 0 }
+.sources { margin-top:12px; font-size:13px; color:#506055 }
+.roles { margin:0 0 28px; padding:clamp(18px,3vw,32px); border:1px solid var(--ink); border-radius:18px; background:#fffef9 }
+.roles h2 { font-size:clamp(20px,2.6vw,28px) }
+.roles p { margin:5px 0 18px }
+.role-map { display:grid; grid-template-columns:1fr .72fr 1.45fr .72fr 1fr; align-items:center; text-align:center }
+.actor { padding:18px 10px; border:1px solid var(--ink); border-radius:12px; display:grid; gap:6px; background:#fff2de }
+.actor small,.edge { font-size:13px }
+.host { background:#e2eed7 }
+.client { border:1px dashed var(--green); background:#fffef9; border-radius:7px; padding:7px; font-size:14px }
+.server { background:#e3ecef }
+.edge { display:grid; color:var(--green); font-weight:700 }
+.edge::after { content:"⟷"; font:28px/1 sans-serif }
+.roles nav { display:flex; flex-wrap:wrap; gap:8px 20px; margin-top:18px; font-size:14px }
+.routing { border-top:1px solid var(--line); margin-top:18px; padding-top:14px }
+.routing summary { cursor:pointer; font-weight:700 }
+.routing table { width:100%; border-collapse:collapse; margin:14px 0; font-size:14px }
+.routing th,.routing td { padding:8px 5px; text-align:left; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
+.routing th { background:#eaf0df }
+.routing p { margin:10px 0 0 }
+footer { justify-content:space-between; border-top:1px solid var(--line); padding:13px 0 22px; color:#506055; font-size:12px; gap:16px }
+@media(max-width:660px) {
+ .role-map { grid-template-columns:1fr; max-width:360px; margin:auto }
+ .edge { display:flex; justify-content:center; align-items:center; gap:8px; padding:5px }
+ .edge::after { content:"↕"; font-size:20px }
+ .actor { padding:10px }
+ .intro { grid-template-columns:1fr; gap:10px; padding:24px 0 20px }
+ .strip { flex-wrap:wrap; padding:12px 16px; gap:8px }
+ .question,.answer { padding:16px }
+ .choices button { padding:6px 10px }
+ .scene { padding:18px 3% }
+ .answer { align-items:flex-start; flex-direction:column }
+ h2 { font-size:17px }
+ .answer p { font-size:16px }
+ footer { flex-wrap:wrap }
+}
+</style>
+</head>
+<body>
+<header><span class="logo" aria-hidden="true">↔</span> AI 入门图解 <a href="https://modelcontextprotocol.io/docs/getting-started/intro">MCP 官方介绍 ↗</a></header>
+<main>
+<section class="intro">
+<h1><b>MCP</b> 是什么？</h1>
+<p>MCP 是一套<strong>通用的连接规则</strong>。有了它，AI 助手就能用同一种方式，找日历查安排、找笔记查资料。</p>
+</section>
+<section class="roles" aria-labelledby="roles-heading">
+<h2 id="roles-heading">你在和谁聊天？</h2>
+<p>你把问题发给 <strong>AI 应用</strong>，也就是平时说的“助手”。它把问题交给大模型，需要查日历时，就让自己里面的 MCP 客户端发消息。</p>
+<div class="role-map" role="group" aria-label="查日程时各角色的分工">
+<div class="actor"><strong>大模型</strong><small>看问题，选工具，写回答</small></div>
+<div class="edge">模型接口</div>
+<div class="actor host"><strong>AI 应用（Host）</strong><small>接收你的问题，安排每一步</small><div class="client"><strong>MCP 客户端</strong><br>替应用收发 MCP 消息</div></div>
+<div class="edge">MCP 协议</div>
+<div class="actor server"><strong>日历 MCP 服务</strong><small>列出工具，执行日历查询</small></div>
+</div>
+<nav aria-label="查看每一步的消息"><a href="#list-heading">1. 客户端拿清单</a><a href="#model-heading">2. 大模型选工具</a><a href="#call-heading">3. 客户端发调用</a><a href="#response-heading">4. 大模型写回答</a></nav>
+<details class="routing" open><summary>接了好几个服务，应用怎么知道该找谁？</summary>
+<p>应用给每个直连的 MCP 服务配一个客户端。日历客户端向日历服务发 <code>tools/list</code>，笔记客户端向笔记服务发同样的请求。应用合并两份清单时，会记住每个工具来自哪里。</p>
+<table aria-label="应用保存的工具对应关系">
+<thead><tr><th scope="col">模型看到的工具名</th><th scope="col">由谁发送调用</th><th scope="col">谁接收</th><th scope="col">服务里的原名</th></tr></thead>
+<tbody>
+<tr><td><code>calendar_search</code></td><td>日历客户端</td><td>日历服务</td><td><code>search</code></td></tr>
+<tr><td><code>notes_search</code></td><td>笔记客户端</td><td>笔记服务</td><td><code>search</code></td></tr>
+</tbody></table>
+<p>比如你问“哪篇笔记提到了项目会？”，模型选中 <code>notes_search</code>，填好关键词“项目会”。应用按这个名字查到第二行，让<strong>笔记客户端</strong>发 <code>tools/call</code>。请求里的 <code>params.name</code> 填笔记服务认识的原名 <code>search</code>，<code>params.arguments</code> 带上模型填好的参数。</p>
+<p>这里的前缀由应用选择，用来区分同名工具。一个服务可以提供很多工具，它们都可以共用这个服务对应的客户端。</p>
+</details>
+<details class="routing" id="ori-source"><summary>对照 Ori 源码，看一次查询怎样发出去</summary>
+<p>假设在 Ori 配了名叫 <code>calendar</code> 的服务，它提供 <code>list_events</code>。这个工具直接提供给模型时，名字是 <code>mcp_calendar_list_events</code>。</p>
+<ol>
+<li><strong>建连接。</strong> <code>sdkMCPClientFactory.Connect</code> 调用 <code>sdkmcp.NewClient</code> 建客户端，再连接这个服务。管理器按服务名保存会话，之后可以复用。<a href="../internal/tools/mcp_sdk.go">mcp_sdk.go 第 49 行</a></li>
+<li><strong>记住工具来自哪。</strong> 拿到工具清单后，Ori 把服务名写进每项工具的资料。直接提供给模型时，<code>mcpDirectTool</code> 同时保存模型看到的名字、服务名和远端工具原名。<a href="../internal/tools/mcp_manager.go">mcp_manager.go 第 753 行</a> · <a href="../internal/tools/mcp_tools.go">mcp_tools.go 第 428 行</a></li>
+<li><strong>按模型的选择执行。</strong> 运行时用 <code>toolIndex[call.Name]</code> 找到那个工具对象并执行。对象把已存好的 <code>calendar</code> 和 <code>list_events</code> 交给管理器。<a href="../internal/runtime/tool_batch.go">tool_batch.go 第 49、74 行</a> · <a href="../internal/tools/mcp_tools.go">mcp_tools.go 第 466 行</a></li>
+<li><strong>发请求。</strong> 管理器取出 <code>calendar</code> 的会话；SDK 适配代码调用 <code>s.session.CallTool</code>，传入 <code>list_events</code> 和日期。Go SDK 把它发成 <code>tools/call</code>。<a href="../internal/tools/mcp_manager.go">mcp_manager.go 第 424 行</a> · <a href="../internal/tools/mcp_sdk.go">mcp_sdk.go 第 199 行</a></li>
+</ol>
+<p>Ori 还提供通用工具 <code>mcp_call</code>。模型用这个入口时，直接填 <code>server</code>、<code>tool</code>、<code>arguments</code>，之后也走同一个管理器。<a href="../internal/tools/mcp_tools.go">mcp_tools.go 第 175 行</a></p>
+</details>
+</section>
+<section class="board" aria-labelledby="demo">
+<div class="strip"><h2 id="demo">动手试一遍</h2><div class="choices" role="group" aria-label="选择示例"><button aria-pressed="true">查日程</button><button aria-pressed="false">找笔记</button><button aria-pressed="false">记待办</button></div></div>
+<div id="story" aria-live="polite" aria-atomic="true">
+<div class="question"><span class="who">你问</span><p class="quote">我下午几点开会？</p></div>
+<figure class="scene">
+<div class="diagram">
+<div class="station"><div class="art" aria-hidden="true"><div class="screen"><div class="face"><i></i><i></i></div></div></div>MCP 客户端</div>
+<div class="route" aria-hidden="true"><span class="track"></span><span class="tag">MCP</span></div>
+<div class="station"><div class="art" aria-hidden="true"><div class="tool"><span>14</span></div></div><span id="tool-name">日历服务</span></div>
+</div><figcaption class="caption">MCP 客户端发出调用，请日历查一下今天下午的安排。</figcaption>
+</figure>
+</div>
+<div class="answer"><div aria-live="polite"><strong id="status">等日历回话</strong><p id="reply">开会时间写在你的日历里。</p></div><button class="action">看日历怎么回 →</button></div>
+</section>
+<p class="note"><strong>为什么要用同一套规则？</strong> 换个助手，只要它也支持 MCP，就能接上同一个日历工具。 <a href="#protocol">看查日程的完整消息 ↓</a></p>
+<section class="protocol" id="protocol" aria-labelledby="protocol-title">
+<h2 id="protocol-title">查一次日程，消息怎么走？</h2>
+<p>假设今天是 2026 年 11 月 28 日，你问「我下午几点开会？」。应用刚接上日历服务。下面按时间顺序看两次 MCP 往返，以及中间那次模型调用。</p>
+<section class="round" aria-labelledby="list-heading">
+<h3 id="list-heading">第一次往返 · 拿到工具清单</h3>
+<div class="exchange">
+<article class="packet"><h4>① 客户端发请求 <span>MCP 客户端 → 日历服务</span></h4>
+<p><code>tools/list</code> 问的是「我可以用哪些工具？」。此时还没选工具，也用不着填日期。</p>
+<pre>{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": <mark>"tools/list"</mark>,
+  "params": {
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": {
+        "name": "calendar-demo", "version": "1.0"
+      },
+      "io.modelcontextprotocol/clientCapabilities": {}
+    }
+  }
+}</pre></article>
+<article class="packet"><h4>② 服务回清单 <span>日历服务 → MCP 客户端</span></h4>
+<p><code>result.tools</code> 是一份列表。这次只有一项：<code>name</code> 写工具名，<code>description</code> 说它能做什么，<code>inputSchema</code> 说参数怎么填。</p>
+<pre>{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "resultType": "complete",
+    "tools": [{
+      "name": <mark>"list_events"</mark>,
+      "description": "查询指定日期的日程",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          <mark>"date"</mark>: {
+            "type": "string",
+            "format": "date",
+            "description": "要查哪一天，按年-月-日填写"
+          }
+        },
+        "required": [<mark>"date"</mark>]
+      }
+    }]
+  }
+}</pre></article>
+</div></section>
+<section class="round" aria-labelledby="model-heading">
+<h3 id="model-heading">应用拿到清单后，怎样交给大模型？</h3>
+<p>客户端把清单交回应用。应用取出工具名、用途和参数规则，改成模型接口能读的工具说明，和你的问题一起发过去。下面画的是消息内容，具体字段名由模型接口决定。</p>
+<div class="exchange">
+<article class="packet"><h4>应用 → 大模型</h4>
+<p>应用在同一次请求里给模型三样东西。</p>
+<pre>今天：2026-11-28
+用户问：我下午几点开会？
+可用工具：<mark>list_events</mark>
+  用途：查询指定日期的日程
+  参数：<mark>date</mark> 必填，按年-月-日填写</pre></article>
+<article class="packet"><h4>大模型 → 应用</h4>
+<p>模型根据问题选中工具，把“今天”换成日期，给应用一条工具调用指令。</p>
+<pre>要用的工具：<mark>list_events</mark>
+填好的参数：{ <mark>"date": "2026-11-28"</mark> }</pre>
+<p>到这里，日历还没收到查询。应用接下来把这条指令交给负责日历的 MCP 客户端。</p></article>
+</div></section>
+<section class="round" aria-labelledby="call-heading">
+<h3 id="call-heading">第二次往返 · 查这一天的日程</h3>
+<div class="exchange">
+<article class="packet"><h4>③ 客户端发起调用 <span>MCP 客户端 → 日历服务</span></h4>
+<p>客户端把模型选好的工具名和参数装进 <code>tools/call</code>，发给日历服务。这是新的请求，所以换了一个 <code>id</code>。</p>
+<pre>{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": <mark>"tools/call"</mark>,
+  "params": {
+    "name": <mark>"list_events"</mark>,
+    "arguments": { <mark>"date": "2026-11-28"</mark> },
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": {
+        "name": "calendar-demo", "version": "1.0"
+      },
+      "io.modelcontextprotocol/clientCapabilities": {}
+    }
+  }
+}</pre></article>
+<article class="packet"><h4>④ 服务回查询结果 <span>日历服务 → MCP 客户端</span></h4>
+<p><code>id</code> 同样是 2，说明这条回复对应刚才的调用。<code>content</code> 给出文字，<code>structuredContent</code> 把每场日程的时间和标题分开列。</p>
+<pre>{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "resultType": "complete",
+    "content": [{
+      "type": "text",
+      "text": "09:00 周例会，14:00 项目会"
+    }],
+    "structuredContent": {
+      "events": [
+        { "time": "09:00", "title": "周例会" },
+        { <mark>"time": "14:00", "title": "项目会"</mark> }
+      ]
+    }
+  }
+}</pre></article>
+</div></section>
+<aside class="reading" id="response-heading"><strong>客户端把结果交回应用，然后呢？</strong>
+<p><b>应用 → 大模型</b>　应用把两场会的时间和标题作为刚才那次工具调用的结果，交回同一段对话。</p>
+<p><b>大模型 → 应用 → 你</b>　模型从两条日程里挑出下午那场，写出「你下午 2 点有个项目会」，应用把这句话显示给你。</p></aside>
+<details><summary>日历必须返回这些字段吗？</summary>
+<p>这个工具自己定了 <code>events</code>、<code>time</code> 和 <code>title</code>。如果要把返回格式也告诉助手，可以在工具清单里加 <code>outputSchema</code>。一旦声明，<code>structuredContent</code> 就必须符合它。</p>
+</details>
+<details open><summary>我已经有一个 HTTP 接口，能直接当 MCP 用吗？</summary>
+<p>假设你的日历接口是 <code>GET /events?date=2026-11-28</code>。助手要直接用它，得知道这个网址、参数名和返回格式。你可以保留这个接口，加一个 MCP 服务：它对助手公布 <code>list_events</code>，收到调用后去访问原接口，再按 MCP 格式回话。</p>
+<p>HTTP 管消息怎么送。通过网络时，MCP 客户端可以把 MCP 消息发到服务的同一个 HTTP 地址；工具跑在本机时，也可以让两个程序直接读写消息（<code>stdio</code>）。两种方式都能用 <code>tools/call</code> 查日程。</p>
+</details>
+<p class="sources">示例采用 MCP 2026-07-28 版。请求中的 <code>_meta</code> 交代协议版本、客户端名称和它支持的能力。 <a href="https://modelcontextprotocol.io/docs/learn/architecture">角色与架构 ↗</a> · <a href="https://modelcontextprotocol.io/specification/2026-07-28/server/tools">工具规范 ↗</a> · <a href="https://modelcontextprotocol.io/specification/2026-07-28/basic/transports">传输规范 ↗</a></p>
+</section>
+</main>
+<footer><span>示例使用虚构数据。实际使用时，需要先接好工具，给它相应的权限。</span><span lang="en">Model Context Protocol</span></footer>
+<script>
+const examples = [
+ { tool:"日历", icon:"14", question:"我下午几点开会？", request:"请日历查一下今天下午的安排。", hint:"开会时间写在你的日历里。", result:"日历把查到的安排发回客户端。", reply:"你下午 2 点有个项目会。" },
+ { tool:"笔记", icon:"≡", question:"上次记的那家面馆叫什么？", request:"请笔记工具找一找写过「面馆」的笔记。", hint:"店名在你上次写的探店笔记里。", result:"笔记工具把找到的那段文字发回客户端。", reply:"叫「巷口面馆」，你还写了句「葱油拌面好吃」。" },
+ { tool:"待办", icon:"✓", question:"帮我记一下，下班买牛奶。", request:"请待办工具加一条「下班买牛奶」。", hint:"这次需要往清单里添一件事。", result:"待办工具添好这件事，把结果发回客户端。", reply:"记好了，你的待办里多了一条「下班买牛奶」。" }
+];
+const select = selector => document.querySelector(selector);
+const buttons = [...document.querySelectorAll(".choices button")];
+let selected = 0;
+let answered = false;
+function render() {
+ const item = examples[selected];
+ buttons.forEach((button,index) => button.setAttribute("aria-pressed",String(index === selected)));
+ select(".who").textContent = selected === 2 ? "你说" : "你问";
+ select(".quote").textContent = item.question;
+ select(".tool span").textContent = item.icon;
+ select("#tool-name").textContent = item.tool + "服务";
+ select(".route").classList.toggle("returning",answered);
+ select(".caption").textContent = answered ? item.result : "MCP 客户端发出调用，" + item.request;
+ select("#status").textContent = answered ? "应用显示模型的回答" : "等" + item.tool + "回话";
+ select("#reply").textContent = answered ? item.reply : item.hint;
+ select(".action").textContent = answered ? "再看一遍 ↻" : "看" + item.tool + "怎么回 →";
+}
+buttons.forEach((button,index) => button.addEventListener("click",() => {
+ selected = index;
+ answered = false;
+ render();
+}));
+select(".action").addEventListener("click",() => {
+ answered = !answered;
+ render();
+});
+</script>
+</body>
+</html>

@@ -1,20 +1,21 @@
 package tool
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
+	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
 )
 
 // CastParams applies safe schema-driven type casting before execution.
-// Ported verbatim from internal/tools/base.go to preserve behavior.
 func CastParams(params map[string]any, schema map[string]any) map[string]any {
 	if schema == nil {
 		return params
 	}
-	schemaType, _ := schema["type"].(string)
-	if schemaType != "object" {
+	if resolveType(schema["type"], params) != "object" {
 		return params
 	}
 	props, _ := schema["properties"].(map[string]any)
@@ -36,13 +37,18 @@ func castValue(val any, schema map[string]any) any {
 	if val == nil {
 		return nil
 	}
-	targetType := resolveType(schema["type"])
+	targetType := resolveType(schema["type"], val)
 	switch targetType {
 	case "integer":
+		if n, ok := val.(json.Number); ok {
+			if i, ok := numberAsInt(n); ok {
+				return i
+			}
+		}
 		if iv, ok := val.(int); ok {
 			return iv
 		}
-		if fv, ok := val.(float64); ok {
+		if fv, ok := val.(float64); ok && float64(int(fv)) == fv {
 			return int(fv)
 		}
 		if sv, ok := val.(string); ok {
@@ -51,16 +57,15 @@ func castValue(val any, schema map[string]any) any {
 			}
 		}
 	case "number":
-		if nv, ok := val.(float64); ok {
-			return nv
-		}
-		if iv, ok := val.(int); ok {
-			return float64(iv)
-		}
-		if sv, ok := val.(string); ok {
-			if nf, err := strconv.ParseFloat(sv, 64); err == nil {
-				return nf
+		switch n := val.(type) {
+		case int:
+			if f := float64(n); int(f) == n {
+				return f
 			}
+		case json.Number:
+			return castNumber(n.String(), n)
+		case string:
+			return castNumber(n, n)
 		}
 	case "string":
 		if sv, ok := val.(string); ok {
@@ -100,21 +105,49 @@ func castValue(val any, schema map[string]any) any {
 	return val
 }
 
-func resolveType(t any) string {
-	if t == nil {
-		return "string"
+// Prefer an already matching JSON type before coercing a union member.
+// A schema without a type (e.g. a reference) leaves values unchanged.
+func resolveType(declared, value any) string {
+	if name, ok := declared.(string); ok {
+		return name
 	}
-	if ts, ok := t.(string); ok {
-		return ts
+	types, _ := declared.([]any)
+	var actual string
+	switch v := value.(type) {
+	case nil:
+		actual = "null"
+	case string:
+		actual = "string"
+	case bool:
+		actual = "boolean"
+	case int:
+		actual = "integer"
+	case json.Number:
+		actual = "number"
+		if _, ok := numberAsInt(v); ok {
+			actual = "integer"
+		}
+	case float64:
+		actual = "number"
+		if math.Trunc(v) == v {
+			actual = "integer"
+		}
+	case []any:
+		actual = "array"
+	case map[string]any:
+		actual = "object"
 	}
-	if tl, ok := t.([]any); ok {
-		for _, item := range tl {
-			if s, ok := item.(string); ok && s != "null" {
-				return s
-			}
+	var fallback string
+	for _, item := range types {
+		name, _ := item.(string)
+		if name == actual || (actual == "integer" && name == "number") {
+			return name
+		}
+		if fallback == "" && name != "null" {
+			fallback = name
 		}
 	}
-	return "string"
+	return fallback
 }
 
 // ValidateParams returns a flat list of validation errors. An empty slice
@@ -123,8 +156,7 @@ func ValidateParams(params map[string]any, schema map[string]any) []string {
 	if schema == nil {
 		return nil
 	}
-	schemaType, _ := schema["type"].(string)
-	if schemaType != "object" {
+	if resolveType(schema["type"], params) != "object" {
 		return nil
 	}
 	return validateObject(params, schema, "")
@@ -132,9 +164,6 @@ func ValidateParams(params map[string]any, schema map[string]any) []string {
 
 func validateObject(params map[string]any, schema map[string]any, path string) []string {
 	var errors []string
-	if params == nil {
-		return errors
-	}
 	props, _ := schema["properties"].(map[string]any)
 	required, _ := schema["required"].([]any)
 
@@ -164,11 +193,11 @@ func validateObject(params map[string]any, schema map[string]any, path string) [
 
 func validateValue(val any, schema map[string]any, path string) []string {
 	var errors []string
-	targetType := resolveType(schema["type"])
+	targetType := resolveType(schema["type"], val)
 	nullable := schema["nullable"] == true
 
 	if val == nil {
-		if nullable {
+		if nullable || targetType == "null" || schema["type"] == nil {
 			return errors
 		}
 		return append(errors, fmt.Sprintf("%s cannot be null", path))
@@ -187,7 +216,7 @@ func validateValue(val any, schema map[string]any, path string) []string {
 		}
 	case "number":
 		switch val.(type) {
-		case int, float64:
+		case int, float64, json.Number:
 		default:
 			errors = append(errors, fmt.Sprintf("%s must be a number", path))
 		}
@@ -232,17 +261,11 @@ func validateValue(val any, schema map[string]any, path string) []string {
 	}
 
 	if targetType == "integer" || targetType == "number" {
-		if v, ok := toFloat64(val); ok {
-			if min, ok := schema["minimum"]; ok {
-				if m, ok := toFloat64(min); ok && v < m {
-					errors = append(errors, fmt.Sprintf("%s must be >= %v", path, m))
-				}
-			}
-			if max, ok := schema["maximum"]; ok {
-				if m, ok := toFloat64(max); ok && v > m {
-					errors = append(errors, fmt.Sprintf("%s must be <= %v", path, m))
-				}
-			}
+		if min := schema["minimum"]; min != nil && lessThan(val, min) {
+			errors = append(errors, fmt.Sprintf("%s must be >= %v", path, min))
+		}
+		if max := schema["maximum"]; max != nil && lessThan(max, val) {
+			errors = append(errors, fmt.Sprintf("%s must be <= %v", path, max))
 		}
 	}
 
@@ -265,16 +288,48 @@ func validateValue(val any, schema map[string]any, path string) []string {
 	return errors
 }
 
-func toFloat64(v any) (float64, bool) {
-	switch n := v.(type) {
-	case int:
-		return float64(n), true
-	case float64:
-		return n, true
-	case string:
-		if f, err := strconv.ParseFloat(n, 64); err == nil {
-			return f, true
-		}
+// Keep the usual float64 for number tools when it round-trips to the same
+// decimal value. Forward higher-precision JSON numbers without rounding.
+func castNumber(text string, original any) any {
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return original
 	}
-	return 0, false
+	short := strconv.FormatFloat(value, 'g', -1, 64)
+	if short == text || !json.Valid([]byte(text)) {
+		return value
+	}
+	exact, ok := new(big.Rat).SetString(text)
+	rounded, comparable := new(big.Rat).SetString(short)
+	if ok && comparable && exact.Cmp(rounded) == 0 {
+		return value
+	}
+	return json.Number(text)
+}
+
+// Integer tools consume Go ints. Decimal and exponent forms are admissible
+// only if their exact mathematical value fits, without rounding through float64.
+func numberAsInt(n json.Number) (int, bool) {
+	if i, err := strconv.Atoi(n.String()); err == nil {
+		return i, true
+	}
+	if !strings.ContainsAny(n.String(), ".eE") {
+		return 0, false
+	}
+	r, ok := new(big.Rat).SetString(n.String())
+	if !ok || !r.IsInt() || !r.Num().IsInt64() {
+		return 0, false
+	}
+	i := r.Num().Int64()
+	return int(i), int64(int(i)) == i
+}
+
+// Compare bounds exactly, including adjacent integers outside float64 precision.
+func lessThan(a, b any) bool {
+	left, ok := new(big.Rat).SetString(fmt.Sprint(a))
+	if !ok {
+		return false
+	}
+	right, ok := new(big.Rat).SetString(fmt.Sprint(b))
+	return ok && left.Cmp(right) < 0
 }

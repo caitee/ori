@@ -10,18 +10,13 @@ import (
 	"time"
 
 	"ori/internal/bus"
+	"ori/internal/config"
 
 	"github.com/gorilla/websocket"
 )
 
-type TelegramConfig struct {
-	Token     string
-	AllowFrom []string
-	BotName   string
-}
-
 type TelegramChannel struct {
-	config    TelegramConfig
+	config    config.TelegramConfig
 	bus       bus.MessageBus
 	conn      *websocket.Conn
 	running   bool
@@ -29,7 +24,7 @@ type TelegramChannel struct {
 	updatesMu sync.Mutex
 }
 
-func NewTelegramChannel(config TelegramConfig, bus bus.MessageBus) *TelegramChannel {
+func NewTelegramChannel(config config.TelegramConfig, bus bus.MessageBus) *TelegramChannel {
 	return &TelegramChannel{
 		config: config,
 		bus:    bus,
@@ -62,14 +57,8 @@ func (c *TelegramChannel) Stop(ctx context.Context) error {
 	return nil
 }
 
-func (c *TelegramChannel) Send(msg bus.OutboundMessage) error {
-	if c.conn == nil {
-		return fmt.Errorf("not connected")
-	}
-
-	// Send via Telegram API
-	// Simplified - actual implementation would call telegram API
-	return nil
+func (c *TelegramChannel) Send(ctx context.Context, msg bus.OutboundMessage) error {
+	return postMessage(ctx, "https://api.telegram.org/bot"+c.config.Token+"/sendMessage", "", map[string]string{"chat_id": msg.ChatID, "text": msg.Content})
 }
 
 func (c *TelegramChannel) pollUpdates(ctx context.Context) {

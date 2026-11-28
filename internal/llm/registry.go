@@ -6,9 +6,7 @@ import (
 	"sync"
 )
 
-// Registry holds named providers keyed by their canonical API name. A second
-// index keeps track of which sourceID registered each provider so callers can
-// bulk-unregister (e.g., when a plugin is unloaded).
+// Registry maps connection names to providers and tracks their registration sources.
 type Registry struct {
 	mu        sync.RWMutex
 	providers map[string]registryEntry

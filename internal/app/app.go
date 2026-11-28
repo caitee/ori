@@ -1,24 +1,28 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"ori/internal/bus"
 	"ori/internal/channels"
 	"ori/internal/config"
 	"ori/internal/cron"
 	"ori/internal/llm"
-	"ori/internal/plugin"
-	"ori/internal/providers"
+	"ori/internal/llm/protocol"
 	"ori/internal/runtime"
 	"ori/internal/session"
 	"ori/internal/skills"
 	"ori/internal/tool"
-	legacytools "ori/internal/tools"
+	"ori/internal/tools/fs"
+	"ori/internal/tools/mcp"
+	"ori/internal/tools/spawn"
 )
 
 // App is the top-level container. It owns shared infrastructure
@@ -33,228 +37,203 @@ type App struct {
 	ToolRegistry tool.Registry
 	LLMRegistry  *llm.Registry
 	Management   *ManagementService
-	MCPManager   *legacytools.MCPManager
-
-	// LegacyProviderRegistry is kept through M5 so plugin code registered
-	// under the old API can still add providers; the bridge adapts them
-	// into the new Registry on App.Start.
-	LegacyProviderRegistry *providers.Registry
+	MCPManager   *mcp.MCPManager
 
 	ChannelManager *channels.Manager
 	CronService    *cron.CronService
-	PluginRegistry *plugin.Registry
+	files          *fs.Filesystem
 
 	Dispatcher *Dispatcher
 	Subagents  *SubagentManager
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx            context.Context
+	cancel         context.CancelFunc
+	dispatcherDone chan struct{}
 }
 
-// New constructs a fresh App with all registries empty.
+// New constructs the configured registries, tools and channel adapters.
 func New(cfg *config.Config) (*App, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	messageBus := bus.New(100)
 
-	sessionDir := "sessions"
-	if cfg.Agents.Workspace != "" {
-		sessionDir = filepath.Join(cfg.Agents.Workspace, "sessions")
+	if err := cfg.ResolveWorkspace(); err != nil {
+		cancel()
+		return nil, err
 	}
+	workspace := cfg.Agents.Workspace
+	sessionDir := filepath.Join(workspace, "sessions")
 	sessionStore, err := session.NewFileSessionStore(sessionDir)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("failed to create session store: %w", err)
 	}
 
-	cronDataDir := "data/cron"
-	if cfg.Agents.Workspace != "" {
-		cronDataDir = filepath.Join(cfg.Agents.Workspace, "data", "cron")
-	}
-	cronJobsFile := filepath.Join(cronDataDir, "jobs.json")
-	cronService := cron.NewCronService(cronJobsFile, func(job *cron.CronJob) {
+	cronJobsFile := filepath.Join(workspace, "data", "cron", "jobs.json")
+	cronService := cron.NewCronService(cronJobsFile, func(ctx context.Context, job *cron.CronJob) error {
 		slog.Info("cron job executing", "name", job.Name)
 		msg := bus.InboundMessage{
 			Channel:    job.Payload.Channel,
 			ChatID:     job.Payload.To,
 			Content:    job.Payload.Message,
-			SessionKey: fmt.Sprintf("%s:%s", job.Payload.Channel, job.Payload.To),
+			SessionKey: cmp.Or(job.Payload.SessionKey, fmt.Sprintf("%s:%s", job.Payload.Channel, job.Payload.To)),
+			Background: true,
 		}
-		messageBus.PublishInbound(msg)
+		return messageBus.SendInbound(ctx, msg)
 	})
 
-	workspace := cfg.Agents.Workspace
-	if workspace == "" {
-		workspace = "."
-	}
-
 	a := &App{
-		Config:                 cfg,
-		Bus:                    messageBus,
-		SessionStore:           sessionStore,
-		SkillLoader:            skills.NewSkillLoader(filepath.Join(workspace, "skills"), ""),
-		ToolRegistry:           tool.NewRegistry(),
-		LLMRegistry:            llm.NewRegistry(),
-		LegacyProviderRegistry: providers.NewRegistry(),
-		ChannelManager:         channels.NewManager(messageBus),
-		CronService:            cronService,
-		PluginRegistry:         plugin.NewRegistry(),
-		ctx:                    ctx,
-		cancel:                 cancel,
+		Config:         cfg,
+		Bus:            messageBus,
+		SessionStore:   sessionStore,
+		SkillLoader:    skills.NewSkillLoader(filepath.Join(workspace, "skills"), ""),
+		ToolRegistry:   tool.NewRegistry(),
+		LLMRegistry:    llm.NewRegistry(),
+		ChannelManager: channels.NewManager(messageBus),
+		CronService:    cronService,
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 	a.SkillLoader.SetDisabled(cfg.Skills.Disabled)
 
-	RegisterDefaults(a.PluginRegistry)
+	if err := a.configureDefaults(); err != nil {
+		a.closeTools()
+		cancel()
+		return nil, err
+	}
 	return a, nil
 }
 
-// Start initializes plugins, builds the dispatcher, wires the subagent
+// Start connects MCP servers, builds the dispatcher, wires the subagent
 // manager, starts channels / cron, and begins consuming inbound messages.
-func (a *App) Start(ctx context.Context) error {
-	slog.Info("starting ori application")
-
-	if err := a.PluginRegistry.InitAll(ctx, a); err != nil {
-		return fmt.Errorf("failed to initialize plugins: %w", err)
+func (a *App) Start(ctx context.Context) (err error) {
+	if err := a.MCPManager.Start(ctx); err != nil {
+		a.closeTools()
+		return err
 	}
-	if p, ok := a.PluginRegistry.Get("tool.mcp"); ok {
-		if mcpPlugin, ok := p.(*mcpToolPlugin); ok {
-			a.MCPManager = mcpPlugin.manager
-		}
-	}
-
-	// Bridge every legacy provider into the new llm.Registry.
-	// This is kept as a short-term transition path for any providers that
-	// still register via LegacyProviderRegistry.
-	for _, name := range a.LegacyProviderRegistry.List() {
-		p, err := a.LegacyProviderRegistry.Get(name)
+	defer func() {
 		if err != nil {
-			continue
+			a.closeTools()
 		}
-		a.LLMRegistry.Register(name, llm.FromLegacy(p), "legacy:"+name)
-	}
-
-	providerName, err := a.defaultProviderName()
+	}()
+	model, err := a.configuredModel(a.Config.Agents)
 	if err != nil {
 		return err
 	}
-	_, err = a.LLMRegistry.Get(providerName)
-	if err != nil {
-		return fmt.Errorf("provider not found: %s", providerName)
-	}
-
-	modelName := a.Config.Agents.Model
-	if modelName == "" {
-		// Use a sensible default when no model is configured
-		modelName = "gpt-4"
-	}
-	model := llm.Model{
-		ID:        modelName,
-		Name:      modelName,
-		Provider:  providerName,
-		Reasoning: a.Config.Agents.EnableReasoning,
-	}
 
 	workspace := a.Config.Agents.Workspace
-	if workspace == "" {
-		workspace = "."
-	}
 
-	// Subagents share the same tool registry minus "spawn" to avoid
-	// recursive spawning, and run against the same llm.StreamFn.
-	streamFn := a.LLMRegistry.StreamFnFor(providerName)
-	subTools := filterTools(a.ToolRegistry.All(), func(t tool.AgentTool) bool {
-		return t.Name() != "spawn"
-	})
-	a.Subagents = NewSubagentManager(streamFn, model, subTools, workspace, a.Bus)
-
-	// Wire the spawn tool now that the manager exists.
-	if spawnTool, ok := a.ToolRegistry.Get("spawn"); ok {
-		if legacy, ok := tool.UnwrapLegacy(spawnTool); ok {
-			if st, ok := legacy.(*legacytools.SpawnTool); ok {
-				st.SetSpawner(a.Subagents)
-			}
-		}
-	}
-
-	// Build the dispatcher last so the subagent spawner is ready.
-	systemPrompt := buildSystemPrompt(workspace, a.SkillLoader)
+	// Stop() and the caller of Start both own the application lifetime.
+	runCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.ctx, cancel)
 	a.Management = NewManagementService(ManagementOptions{
-		Config:       a.Config,
-		SkillLoader:  a.SkillLoader,
-		SessionStore: a.SessionStore,
-		MCPManager:   a.MCPManager,
-		ToolRegistry: a.ToolRegistry,
+		Config:          a.Config,
+		PrepareHotApply: a.prepareHotConfig,
+		SkillLoader:     a.SkillLoader,
+		SessionStore:    a.SessionStore,
+		MCPManager:      a.MCPManager,
+		ToolRegistry:    a.ToolRegistry,
 	})
 	a.Dispatcher = NewDispatcher(DispatcherOptions{
-		Bus:              a.Bus,
-		SessionStore:     a.SessionStore,
-		ToolRegistry:     a.ToolRegistry,
-		StreamFn:         streamFn,
-		Model:            model,
-		Temperature:      a.Config.Agents.Temperature,
-		MaxTokens:        a.Config.Agents.MaxTokens,
-		EnableReasoning:  a.Config.Agents.EnableReasoning,
-		ReasoningEffort:  a.Config.Agents.ReasoningEffort,
-		SkillLoader:      a.SkillLoader,
-		Management:       a.Management,
-		MCPManager:       a.MCPManager,
-		SystemPrompt:     systemPrompt,
-		TransformContext: runtime.RuntimeContextTransform(runtime.RuntimeContext{}),
-		Subagents:        a.Subagents,
+		Deliver:      a.deliverReply,
+		Settings:     a.agentSettings(a.Config.Agents, model),
+		Bus:          a.Bus,
+		SessionStore: a.SessionStore,
+		ToolRegistry: a.ToolRegistry,
+		SkillLoader:  a.SkillLoader,
+		Management:   a.Management,
+		MCPManager:   a.MCPManager,
 	})
-	a.Management.SetHotApply(a.applyHotConfig)
+	a.Subagents = NewSubagentManager(runCtx, &a.Dispatcher.settings, a.ToolRegistry, workspace, a.Bus)
+	a.Dispatcher.subagents = a.Subagents
+	a.ToolRegistry.Register(spawn.NewSpawnTool(a.Subagents.Spawn))
 
-	if err := a.CronService.Start(ctx); err != nil {
-		slog.Error("failed to start cron service", "error", err)
+	if err := a.CronService.Start(runCtx); err != nil {
+		stop()
+		cancel()
+		return fmt.Errorf("start cron: %w", err)
 	}
-	if err := a.ChannelManager.StartAll(ctx); err != nil {
+	if err := a.ChannelManager.StartAll(runCtx); err != nil {
 		slog.Error("failed to start channels", "error", err)
 	}
 
+	a.dispatcherDone = make(chan struct{})
 	go func() {
-		if err := a.Dispatcher.Run(ctx); err != nil && err != context.Canceled {
+		defer close(a.dispatcherDone)
+		defer stop()
+		defer cancel()
+		if err := a.Dispatcher.Run(runCtx); err != nil && err != context.Canceled {
 			slog.Error("dispatcher error", "error", err)
 		}
 	}()
 
-	slog.Info("ori application started", "provider", providerName, "model", modelName)
+	slog.Info("ori application started", "provider", model.Provider, "api", model.API, "model", model.ID)
 	return nil
 }
 
-func (a *App) applyHotConfig() error {
-	providerName, err := a.defaultProviderName()
+// deliverReply also supports local consumers that use a custom bus channel.
+func (a *App) deliverReply(ctx context.Context, msg bus.OutboundMessage) error {
+	if a.ChannelManager.Get(msg.Channel) != nil {
+		return a.ChannelManager.Send(ctx, msg)
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return a.Bus.SendOutbound(ctx, msg)
+}
+
+func (a *App) prepareHotConfig(settings config.AgentDefaults) (func(), error) {
+	model, err := a.configuredModel(settings)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := a.LLMRegistry.Get(providerName); err != nil {
-		return fmt.Errorf("provider not found: %s", providerName)
+	return func() {
+		next := a.agentSettings(settings, model)
+		a.Dispatcher.settings.Store(&next)
+	}, nil
+}
+
+func (a *App) agentSettings(s config.AgentDefaults, model llm.Model) AgentSettings {
+	return AgentSettings{
+		Model:             model,
+		StreamFn:          a.LLMRegistry.StreamFnFor(model.Provider),
+		SystemPrompt:      buildSystemPrompt(s.Workspace, a.SkillLoader),
+		EnableReasoning:   s.EnableReasoning,
+		ReasoningEffort:   s.ReasoningEffort,
+		Temperature:       s.Temperature,
+		MaxTokens:         s.MaxTokens,
+		MaxToolIterations: s.MaxToolIterations,
+		TransformContext:  runtime.RuntimeContextTransform(runtime.RuntimeContext{}),
 	}
-	modelName := a.Config.Agents.Model
-	if modelName == "" {
-		modelName = "gpt-4"
+}
+
+func (a *App) configuredModel(settings config.AgentDefaults) (llm.Model, error) {
+	name, err := a.defaultProviderName(settings.Provider)
+	if err != nil {
+		return llm.Model{}, err
 	}
-	model := llm.Model{
-		ID:        modelName,
-		Name:      modelName,
-		Provider:  providerName,
-		Reasoning: a.Config.Agents.EnableReasoning,
+	p, err := a.LLMRegistry.Get(name)
+	if err != nil {
+		return llm.Model{}, err
 	}
-	if a.Dispatcher != nil {
-		workspace := a.Config.Agents.Workspace
-		if workspace == "" {
-			workspace = "."
+	id, err := settings.ModelFor(name, a.Config.Providers)
+	if err != nil {
+		return llm.Model{}, err
+	}
+	api := settings.API
+	if client, ok := p.(*protocol.Client); ok {
+		if api == "" {
+			api = client.API()
 		}
-		a.Dispatcher.ApplyRuntimeSettings(
-			a.LLMRegistry.StreamFnFor(providerName),
-			model,
-			a.Config.Agents.EnableReasoning,
-			a.Config.Agents.ReasoningEffort,
-			a.Config.Agents.Temperature,
-			a.Config.Agents.MaxTokens,
-		)
-		a.Dispatcher.SetSystemPrompt(buildSystemPrompt(workspace, a.SkillLoader))
+		if !protocol.Supported(api) {
+			return llm.Model{}, fmt.Errorf("unsupported model protocol %q", api)
+		}
+	} else if api != "" {
+		return llm.Model{}, fmt.Errorf("provider %q does not accept a protocol override", name)
 	}
-	return nil
+	return llm.Model{
+		ID: id, Name: id, API: api, Provider: name,
+		Reasoning: settings.EnableReasoning, ContextWindow: settings.ContextWindowTokens, MaxTokens: settings.MaxTokens,
+	}, nil
 }
 
 func buildSystemPrompt(workspace string, loader *skills.SkillLoader) string {
@@ -280,62 +259,51 @@ func (a *App) Stop() error {
 	a.cancel()
 	a.ChannelManager.StopAll()
 	a.CronService.Stop()
-	a.Bus.Close()
-	if err := a.PluginRegistry.CloseAll(); err != nil {
-		slog.Error("error closing plugins", "error", err)
+	if a.Subagents != nil {
+		a.Subagents.Stop()
 	}
+	if a.dispatcherDone != nil {
+		<-a.dispatcherDone
+	}
+	a.Bus.Close()
+	a.closeTools()
 	slog.Info("ori application stopped")
 	return nil
 }
 
 // defaultProviderName resolves the configured provider, falling back to the
 // first registered provider when set to "auto" or empty.
-func (a *App) defaultProviderName() (string, error) {
-	name := a.Config.Agents.Provider
+func (a *App) defaultProviderName(name string) (string, error) {
 	if name != "" && name != "auto" {
+		// Viper folds map keys to lowercase, but preserves the selector's value.
+		if canonical := strings.ToLower(name); canonical != name {
+			if _, ok := a.Config.Providers.Connections[canonical]; ok {
+				return canonical, nil
+			}
+		}
 		return name, nil
 	}
 	names := a.LLMRegistry.List()
 	if len(names) == 0 {
 		return "", fmt.Errorf("no providers registered")
 	}
-	return names[0], nil
+	return slices.Min(names), nil
 }
 
-// GetDefaultProvider returns the legacy LLMProvider for the default
-// provider name. Kept for compatibility with callers that still need the
-// legacy interface (heartbeat adapter, memory consolidator).
-func (a *App) GetDefaultProvider() (providers.LLMProvider, error) {
-	name, err := a.defaultProviderName()
-	if err != nil {
-		return nil, err
+func (a *App) closeTools() {
+	if a.MCPManager != nil {
+		if err := a.MCPManager.Close(); err != nil {
+			slog.Warn("closing MCP", "error", err)
+		}
 	}
-	return a.LegacyProviderRegistry.Get(name)
+	if a.files != nil {
+		a.files.Close()
+		a.files = nil
+	}
 }
-
-// plugin.AppContext glue -------------------------------------------------
-
-func (a *App) GetConfig() any           { return a.Config }
-func (a *App) GetBus() any              { return a.Bus }
-func (a *App) GetSessionStore() any     { return a.SessionStore }
-func (a *App) GetToolRegistry() any     { return a.ToolRegistry }
-func (a *App) GetProviderRegistry() any { return a.LegacyProviderRegistry }
-func (a *App) GetLLMRegistry() any      { return a.LLMRegistry }
-func (a *App) GetChannelManager() any   { return a.ChannelManager }
-func (a *App) GetCronService() any      { return a.CronService }
 
 // Context returns the App-level cancellable context.
 func (a *App) Context() context.Context { return a.ctx }
 
 // Done is the App-level shutdown signal.
 func (a *App) Done() <-chan struct{} { return a.ctx.Done() }
-
-func filterTools(in []tool.AgentTool, keep func(tool.AgentTool) bool) []tool.AgentTool {
-	out := make([]tool.AgentTool, 0, len(in))
-	for _, t := range in {
-		if keep(t) {
-			out = append(out, t)
-		}
-	}
-	return out
-}

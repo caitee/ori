@@ -2,9 +2,11 @@ package app_test
 
 import (
 	"context"
+	stderrors "errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,7 +18,7 @@ import (
 	"ori/internal/session"
 	"ori/internal/skills"
 	"ori/internal/tool"
-	legacytools "ori/internal/tools"
+	"ori/internal/tools/mcp"
 )
 
 // fakeStream returns a scripted stream that replies with fixed text.
@@ -54,8 +56,10 @@ func newTestDispatcher(t *testing.T, reply string) (*app.Dispatcher, bus.Message
 		Bus:          b,
 		SessionStore: store,
 		ToolRegistry: tool.NewRegistry(),
-		StreamFn:     fakeStreamFn(reply),
-		Model:        llm.Model{ID: "test-model", Provider: "fake", API: "openai"},
+		Settings: app.AgentSettings{
+			StreamFn: fakeStreamFn(reply),
+			Model:    llm.Model{ID: "test-model", Provider: "fake", API: "openai"},
+		},
 	})
 	return d, b, dir
 }
@@ -86,33 +90,33 @@ func TestDispatcherInjectsRelevantMCPDirectTools(t *testing.T) {
 		t.Fatalf("session store: %v", err)
 	}
 
-	browser := legacytools.MCPServerConfig{
+	browser := mcp.MCPServerConfig{
 		Name:        "browser",
 		Command:     "server",
 		Description: "Browser automation and screenshots",
 	}
-	notes := legacytools.MCPServerConfig{
+	notes := mcp.MCPServerConfig{
 		Name:        "notes",
 		Command:     "server",
 		Description: "Personal notes",
 	}
-	manager := legacytools.NewMCPManager(legacytools.MCPManagerOptions{
-		Config: &legacytools.MCPConfig{Servers: map[string]legacytools.MCPServerConfig{
+	manager := mcp.NewMCPManager(mcp.MCPManagerOptions{
+		Config: &mcp.MCPConfig{Servers: map[string]mcp.MCPServerConfig{
 			"browser": browser,
 			"notes":   notes,
 		}},
-		Cache: &legacytools.MCPMetadataCache{Servers: map[string]legacytools.MCPServerMetadata{
+		Cache: &mcp.MCPMetadataCache{Servers: map[string]mcp.MCPServerMetadata{
 			"browser": {
-				ConfigHash: legacytools.HashMCPServerConfig(browser),
-				Tools: []legacytools.MCPToolMeta{{
+				ConfigHash: mcp.HashMCPServerConfig(browser),
+				Tools: []mcp.MCPToolMeta{{
 					Name:        "take_screenshot",
 					Description: "Capture a screenshot of the current browser page",
 					InputSchema: map[string]any{"type": "object"},
 				}},
 			},
 			"notes": {
-				ConfigHash: legacytools.HashMCPServerConfig(notes),
-				Tools: []legacytools.MCPToolMeta{{
+				ConfigHash: mcp.HashMCPServerConfig(notes),
+				Tools: []mcp.MCPToolMeta{{
 					Name:        "create_note",
 					Description: "Create a note",
 					InputSchema: map[string]any{"type": "object"},
@@ -132,9 +136,11 @@ func TestDispatcherInjectsRelevantMCPDirectTools(t *testing.T) {
 		Bus:          bus.New(10),
 		SessionStore: store,
 		ToolRegistry: tool.NewRegistry(),
-		StreamFn:     stream,
-		Model:        llm.Model{ID: "test-model", Provider: "fake", API: "openai"},
 		MCPManager:   manager,
+		Settings: app.AgentSettings{
+			StreamFn: stream,
+			Model:    llm.Model{ID: "test-model", Provider: "fake", API: "openai"},
+		},
 	})
 
 	if _, err := d.ProcessDirect(context.Background(), "take a browser screenshot", "cli:k", "cli", "k"); err != nil {
@@ -175,8 +181,9 @@ func hasToolName(names []string, want string) bool {
 
 func TestDispatcherExecuteCommandHandlesAliasesAndResetSession(t *testing.T) {
 	d, _, _ := newTestDispatcher(t, "hello")
-	sess := d.Session("cli:test")
-	sess.Messages = append(sess.Messages, session.Message{Role: "user", Content: "old"})
+	if _, err := d.ProcessDirect(t.Context(), "old", "cli:test", "cli", "test"); err != nil {
+		t.Fatal(err)
+	}
 
 	result, handled := d.ExecuteCommand(context.Background(), "/clear", bus.InboundMessage{
 		Channel: "cli", SenderID: "u", ChatID: "test", SessionKey: "cli:test",
@@ -187,7 +194,11 @@ func TestDispatcherExecuteCommandHandlesAliasesAndResetSession(t *testing.T) {
 	if result == nil || !result.ResetSession {
 		t.Fatalf("expected reset-session result, got %+v", result)
 	}
-	if got := len(d.Session("cli:test").Messages); got != 0 {
+	sess, err := d.Session("cli:test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(sess.Messages); got != 0 {
 		t.Fatalf("expected session messages to be cleared, got %d", got)
 	}
 }
@@ -245,8 +256,8 @@ func TestDispatcherSessionsCommandReturnsHistoryFallback(t *testing.T) {
 		UpdatedAt: time.Date(2026, 5, 15, 8, 5, 0, 0, time.UTC),
 		Metadata:  map[string]any{},
 		Messages: []session.Message{
-			{Role: "user", Content: "restore this conversation"},
-			{Role: "assistant", Content: "ok"},
+			{Role: "user", Content: session.Text("restore this conversation")},
+			{Role: "assistant", Content: session.Text("ok")},
 		},
 	}
 	if err := store.Save(history); err != nil {
@@ -257,9 +268,11 @@ func TestDispatcherSessionsCommandReturnsHistoryFallback(t *testing.T) {
 		Bus:          bus.New(10),
 		SessionStore: store,
 		ToolRegistry: tool.NewRegistry(),
-		StreamFn:     fakeStreamFn("unused"),
-		Model:        llm.Model{ID: "test-model", Provider: "fake", API: "openai"},
 		Management:   mgmt,
+		Settings: app.AgentSettings{
+			StreamFn: fakeStreamFn("unused"),
+			Model:    llm.Model{ID: "test-model", Provider: "fake", API: "openai"},
+		},
 	})
 
 	result, handled := d.ExecuteCommand(context.Background(), "/sessions", bus.InboundMessage{SessionKey: "cli:current"})
@@ -287,17 +300,17 @@ func TestManagementSessionMessagesReturnsFullTranscript(t *testing.T) {
 		UpdatedAt: time.Date(2026, 5, 15, 8, 5, 0, 0, time.UTC),
 		Metadata:  map[string]any{},
 		Messages: []session.Message{
-			{Role: "user", Content: "first user message"},
-			{Role: "assistant", Content: []any{
-				map[string]any{"type": "thinking", "thinking": "model private reasoning"},
-				map[string]any{"type": "text", "text": "assistant answer"},
+			{Role: "user", Content: session.Text("first user message")},
+			{Role: "assistant", Content: session.Content{
+				llm.ThinkingContent{Thinking: "model private reasoning"},
+				llm.TextContent{Text: "assistant answer"},
 			}, ToolCalls: []session.ToolCall{{
 				ID:        "call_1",
 				Name:      "read_file",
 				Arguments: map[string]any{"path": "demo.md"},
 			}}},
-			{Role: "tool", Name: "read_file", ToolCallID: "call_1", Content: "file contents"},
-			{Role: "user", Content: []any{map[string]any{"text": "second user message"}}},
+			{Role: "tool", Name: "read_file", ToolCallID: "call_1", Content: session.Text("file contents")},
+			{Role: "user", Content: session.Text("second user message")},
 		},
 	}
 	if err := store.Save(history); err != nil {
@@ -316,7 +329,7 @@ func TestManagementSessionMessagesReturnsFullTranscript(t *testing.T) {
 	if messages[1].Content != "assistant answer" || messages[1].Reasoning != "model private reasoning" {
 		t.Fatalf("expected assistant content and reasoning to be split, got %+v", messages[1])
 	}
-	if len(messages[1].ToolCalls) != 1 || messages[1].ToolCalls[0].Name != "read_file" || !strings.Contains(messages[1].ToolCalls[0].Arguments, "demo.md") {
+	if len(messages[1].ToolCalls) != 1 || messages[1].ToolCalls[0].Name != "read_file" || messages[1].ToolCalls[0].Arguments["path"] != "demo.md" {
 		t.Fatalf("expected assistant tool call details, got %+v", messages[1])
 	}
 	if messages[2].Role != "tool" || messages[2].Name != "read_file" || messages[2].Content != "file contents" {
@@ -370,9 +383,11 @@ description: "Demo skill"
 		Bus:          b,
 		SessionStore: store,
 		ToolRegistry: tool.NewRegistry(),
-		StreamFn:     stream,
-		Model:        llm.Model{ID: "test-model", Provider: "fake", API: "openai"},
 		SkillLoader:  skills.NewSkillLoader(skillsDir, ""),
+		Settings: app.AgentSettings{
+			StreamFn: stream,
+			Model:    llm.Model{ID: "test-model", Provider: "fake", API: "openai"},
+		},
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -423,9 +438,11 @@ description: "Demo skill"
 		Bus:          bus.New(10),
 		SessionStore: store,
 		ToolRegistry: tool.NewRegistry(),
-		StreamFn:     fakeStreamFn("unused"),
-		Model:        llm.Model{ID: "test-model", Provider: "fake", API: "openai"},
 		SkillLoader:  skills.NewSkillLoader(skillsDir, filepath.Join(dir, "no-builtins")),
+		Settings: app.AgentSettings{
+			StreamFn: fakeStreamFn("unused"),
+			Model:    llm.Model{ID: "test-model", Provider: "fake", API: "openai"},
+		},
 	})
 
 	result, handled := d.ExecuteCommand(context.Background(), "/skills", bus.InboundMessage{SessionKey: "k"})
@@ -534,8 +551,10 @@ func TestDispatcherStopCommandAbortsRun(t *testing.T) {
 		Bus:          b,
 		SessionStore: store,
 		ToolRegistry: tool.NewRegistry(),
-		StreamFn:     blockStream,
-		Model:        llm.Model{ID: "m"},
+		Settings: app.AgentSettings{
+			StreamFn: blockStream,
+			Model:    llm.Model{ID: "m"},
+		},
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -580,9 +599,9 @@ func TestDispatcherFormatsErrorsForUser(t *testing.T) {
 				false,
 			)
 			out <- llm.StreamEvent{
-				Kind:         llm.StreamEventError,
-				StopReason:   llm.StopReasonError,
-				ErrorMessage: structuredErr.Error(),
+				Kind:       llm.StreamEventError,
+				StopReason: llm.StopReasonError,
+				Err:        structuredErr,
 			}
 		}()
 		return out
@@ -596,8 +615,10 @@ func TestDispatcherFormatsErrorsForUser(t *testing.T) {
 		Bus:          b,
 		SessionStore: store,
 		ToolRegistry: tool.NewRegistry(),
-		StreamFn:     errorStream,
-		Model:        llm.Model{ID: "m"},
+		Settings: app.AgentSettings{
+			StreamFn: errorStream,
+			Model:    llm.Model{ID: "m"},
+		},
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -666,5 +687,261 @@ func TestDispatcherFormatsCommandErrors(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timeout waiting for error message")
+	}
+}
+
+func TestDispatcherSteersWithoutInterruptingTheSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	entered := make(chan struct{})
+
+	release := make(chan struct{})
+	releaseFirst := sync.OnceFunc(func() { close(release) })
+	defer releaseFirst()
+	var nextHistory []llm.Message
+	stream := func(ctx context.Context, m llm.Model, c llm.Context, o llm.StreamOptions) llm.EventStream {
+		last := c.Messages[len(c.Messages)-1].(llm.UserMessage).Content[0].(llm.TextContent).Text
+		switch last {
+		case "first":
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				t.Error("steering canceled active stream")
+			}
+		case "second":
+			nextHistory = c.Messages
+		}
+		return fakeStreamFn(last)(ctx, m, c, o)
+	}
+	store, err := session.NewFileSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := bus.New(8)
+	d := app.NewDispatcher(app.DispatcherOptions{
+		Bus:          b,
+		SessionStore: store,
+		ToolRegistry: tool.NewRegistry(),
+		Settings: app.AgentSettings{
+			StreamFn: stream,
+		},
+	})
+	go d.Run(ctx)
+	send := func(key, text string) {
+		b.PublishInbound(bus.InboundMessage{Channel: "cli", ChatID: key, SessionKey: key, Content: text})
+	}
+	send("same", "first")
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	send("same", "second")
+	send("other", "independent")
+	select {
+	case out := <-b.ConsumeOutbound():
+		if out.Content != "independent" {
+			t.Fatalf("reply before first run finished: %q", out.Content)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	releaseFirst()
+	{
+		select {
+		case out := <-b.ConsumeOutbound():
+			if out.Content != "second" {
+				t.Fatalf("final reply: %+v", out)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if len(nextHistory) != 3 {
+		t.Fatalf("replacement history: %v", nextHistory)
+	}
+	completed, ok := nextHistory[1].(llm.AssistantMessage)
+	if !ok || completed.StopReason != llm.StopReasonStop {
+		t.Fatalf("steering lost completed turn: %v", nextHistory)
+	}
+	sess, err := store.GetOrCreate("same")
+	if err != nil || len(sess.Messages) != 4 || sess.Messages[2].Content.Text() != "second" {
+		t.Fatalf("steering persistence: %+v, %v", sess, err)
+	}
+}
+
+func TestDispatcherAppliesConfiguredToolRoundLimit(t *testing.T) {
+	dir := t.TempDir()
+	store, err := session.NewFileSessionStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	stream := func(ctx context.Context, m llm.Model, c llm.Context, o llm.StreamOptions) llm.EventStream {
+		calls++
+		if calls > 1 {
+			return fakeStreamFn("unexpected extra turn")(ctx, m, c, o)
+		}
+		out := make(chan llm.StreamEvent, 1)
+		msg := llm.AssistantMessage{StopReason: llm.StopReasonToolUse, Content: []llm.Content{llm.ToolCallContent{ID: "a", Name: "missing"}}}
+		out <- llm.StreamEvent{Kind: llm.StreamEventDone, Message: &msg}
+		close(out)
+		return out
+	}
+	d := app.NewDispatcher(app.DispatcherOptions{
+		SessionStore: store,
+		ToolRegistry: tool.NewRegistry(),
+		Settings: app.AgentSettings{
+			StreamFn:          stream,
+			MaxToolIterations: 1,
+		},
+	})
+	_, err = d.ProcessDirect(context.Background(), "go", "s", "cli", "s")
+	var structured *errors.Error
+	if !stderrors.As(err, &structured) || structured.Code != errors.CodeRuntimeToolIterationLimit || calls != 1 {
+		t.Fatalf("calls=%d error=%v", calls, err)
+	}
+	reopened, err := session.NewFileSessionStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := reopened.GetOrCreate("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := sess.Messages
+	if len(msgs) != 4 || msgs[3].ErrorMessage != structured.Message || msgs[3].StopReason != string(llm.StopReasonError) {
+		t.Fatalf("persisted transcript: %+v", msgs)
+	}
+}
+
+func TestInboundResetOnlyWaitsForItsSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	entered, finishing, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	releaseFirst := sync.OnceFunc(func() { close(release) })
+	defer releaseFirst()
+	store, err := session.NewFileSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := bus.New(16)
+	stream := func(ctx context.Context, m llm.Model, c llm.Context, opts llm.StreamOptions) llm.EventStream {
+		user := c.Messages[len(c.Messages)-1].(llm.UserMessage).Content[0].(llm.TextContent).Text
+		if user == "first" {
+			close(entered)
+			return make(chan llm.StreamEvent)
+		}
+		if user == "after reset" && len(c.Messages) != 1 {
+			t.Errorf("reset lost its place in the queue: %v", c.Messages)
+		}
+		return fakeStreamFn(user)(ctx, m, c, opts)
+	}
+	d := app.NewDispatcher(app.DispatcherOptions{
+		Bus:          b,
+		SessionStore: store,
+		ToolRegistry: tool.NewRegistry(),
+		Settings: app.AgentSettings{
+			StreamFn: stream,
+		},
+	})
+	d.SubscribeRuntimeEvents(func(e runtime.Event) {
+		if turn, ok := e.TurnEnd(); ok && turn.Assistant.StopReason == llm.StopReasonAborted {
+			close(finishing)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	})
+	go d.Run(ctx)
+	send := func(key, content string) {
+		b.PublishInbound(bus.InboundMessage{Channel: "cli", ChatID: key, SessionKey: key, Content: content})
+	}
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	next := func() bus.OutboundMessage {
+		t.Helper()
+		select {
+		case out := <-b.ConsumeOutbound():
+			return out
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return bus.OutboundMessage{}
+		}
+	}
+	send("one", "first")
+	wait(entered)
+	send("one", "/new")
+	wait(finishing)
+	send("one", "after reset")
+	send("two", "independent")
+	if out := next(); out.Content != "independent" {
+		t.Fatalf("expected other session first: %+v", out)
+	}
+	releaseFirst()
+	// The old turn reports its cancellation, then /new acknowledges the reset.
+	_ = next()
+	if out := next(); out.Content != "New session started." {
+		t.Fatalf("missing reset reply: %+v", out)
+	}
+	if out := next(); out.Content != "after reset" {
+		t.Fatalf("missing new turn: %+v", out)
+	}
+}
+
+type failingTranscriptStore struct {
+	session.SessionStore
+	role    string
+	failure error
+}
+
+func (s failingTranscriptStore) AppendMessage(key string, msg session.Message) error {
+	if msg.Role == s.role {
+		return s.failure
+	}
+	return s.SessionStore.AppendMessage(key, msg)
+}
+
+func (s failingTranscriptStore) Reset(string) error { return s.failure }
+
+func TestDispatcherReportsTranscriptFailures(t *testing.T) {
+	for _, role := range []string{"user", "assistant"} {
+		t.Run(role, func(t *testing.T) {
+			store, err := session.NewFileSessionStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			failure := stderrors.New("session write failed")
+			d := app.NewDispatcher(app.DispatcherOptions{
+				ToolRegistry: tool.NewRegistry(),
+				SessionStore: failingTranscriptStore{store, role, failure},
+				Settings: app.AgentSettings{
+					StreamFn: fakeStreamFn("ok"),
+				},
+			})
+			out, err := d.ProcessDirect(t.Context(), "hello", "s", "cli", "c")
+			if out != nil || !stderrors.Is(err, failure) {
+				t.Fatalf("response %v, error %v", out, err)
+			}
+			sess, err := store.GetOrCreate("s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (role == "user" && len(sess.Messages) != 0) || (role == "assistant" && len(sess.Messages) != 1) {
+				t.Fatalf("unexpected transcript: %v", sess.Messages)
+			}
+			result, _ := d.ExecuteCommand(t.Context(), "/new", bus.InboundMessage{SessionKey: "s"})
+			if result.ResetSession || result.ClearViewport || !strings.Contains(result.Text, failure.Error()) {
+				t.Fatalf("failed reset: %+v", result)
+			}
+		})
 	}
 }

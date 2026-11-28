@@ -3,20 +3,17 @@ package channels
 import (
 	"context"
 	"fmt"
+
 	"ori/internal/bus"
+	"ori/internal/config"
 )
 
-type WeComConfig struct {
-	CorpID     string
-	CorpSecret string
-}
-
 type WeComChannel struct {
-	config WeComConfig
+	config config.WeComConfig
 	bus    bus.MessageBus
 }
 
-func NewWeComChannel(config WeComConfig, bus bus.MessageBus) *WeComChannel {
+func NewWeComChannel(config config.WeComConfig, bus bus.MessageBus) *WeComChannel {
 	return &WeComChannel{config: config, bus: bus}
 }
 
@@ -27,6 +24,6 @@ func (c *WeComChannel) Start(ctx context.Context) error {
 	return nil // Not implemented
 }
 func (c *WeComChannel) Stop(ctx context.Context) error { return nil }
-func (c *WeComChannel) Send(msg bus.OutboundMessage) error {
+func (c *WeComChannel) Send(ctx context.Context, msg bus.OutboundMessage) error {
 	return fmt.Errorf("not implemented")
 }

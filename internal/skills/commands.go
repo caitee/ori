@@ -69,14 +69,18 @@ func ExpandSkillCommand(loader *SkillLoader, text string) (string, bool) {
 	if skill == nil {
 		return text, false
 	}
-	body := strings.TrimSpace(skill.Content)
-	location := skill.Path
-	baseDir := filepath.Dir(location)
-	block := fmt.Sprintf("<skill name=%q location=%q>\nReferences are relative to %s.\n\n%s\n</skill>", skill.Name, location, baseDir, body)
+	block := formatSkillBody(skill)
 	if args != "" {
 		return block + "\n\nUser: " + args, true
 	}
 	return block, true
+}
+
+func formatSkillBody(skill *Skill) string {
+	body := strings.TrimSpace(skill.Content)
+	location := skill.Path
+	baseDir := filepath.Dir(location)
+	return fmt.Sprintf("<skill name=%q location=%q>\nReferences are relative to %s.\n\n%s\n</skill>", skill.Name, location, baseDir, body)
 }
 
 func formatMissingDeps(items []string) string {

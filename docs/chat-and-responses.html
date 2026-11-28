@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f8f7f1">
+<title>Chat 与 Responses · OpenAI 接口图解</title>
+<style>
+:root{--paper:#f8f7f1;--ink:#192b2a;--muted:#4e615c;--line:#cdd4ca;--blue:#234f9f;--pale-blue:#eaf0fc;--green:#0d6046;--pale-green:#e3f2e6;--mono:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace;font-family:"DM Sans","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--paper);line-height:1.65}
+*{box-sizing:border-box}body{margin:0}main,header,footer{max-width:1200px;margin:auto;padding-inline:clamp(18px,5vw,70px)}header{display:flex;align-items:center;justify-content:space-between;min-height:68px;gap:16px;border-bottom:1px solid var(--line)}.brand{display:flex;align-items:center;gap:10px;font-weight:750}.brand span{background:var(--ink);color:white;font:700 14px var(--mono);padding:5px 6px;border-radius:5px}nav{display:flex;gap:22px}a{color:inherit;text-underline-offset:4px}nav a{font-size:14px;text-decoration:none}nav a:hover,footer a:hover{text-decoration:underline}button,summary{cursor:pointer}button{font:inherit}button:focus-visible,summary:focus-visible,a:focus-visible{outline:3px solid #b85918;outline-offset:4px}
+.hero{display:grid;grid-template-columns:1.38fr 1fr;align-items:center;gap:34px;padding:48px 0 40px}.hero h1{font:650 clamp(40px,5.2vw,72px)/1.13 "DM Sans",Helvetica,"PingFang SC",sans-serif;letter-spacing:-.06em;margin:0 0 18px}.hero h1 small{font:500 .55em "PingFang SC",sans-serif;vertical-align:.12em;letter-spacing:0}.hero p{max-width:34em;margin:0;color:var(--muted);font-size:16px}.hero strong{color:var(--ink)}.map{position:relative;background-color:#203733;background-image:radial-gradient(#46605b 1px,transparent 1px);background-size:15px 15px;border-radius:14px;padding:25px;color:#f6f8ee}.lane{display:grid;grid-template-columns:1fr auto .83fr;gap:9px;align-items:center}.lane+.lane{border-top:1px dashed #61756a;margin-top:16px;padding-top:16px}.lane b{font:600 17px var(--mono)}.lane small,.lane span{font-size:13px}.lane small{display:block;color:#ccdbd1}.lane span{background:#dbe7fd;color:#203d73;border-radius:5px;text-align:center;padding:4px 6px;font-weight:650}.lane+.lane span{background:#c5e9c9;color:#1a5138}.lane i{color:#ccdbd1;font-style:normal}
+section{scroll-margin-top:18px;margin:0 0 50px}h2{font-size:clamp(23px,3vw,34px);letter-spacing:-.045em;line-height:1.25;margin:0}h3,p,figure{margin:0}.section-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:17px}.switch{display:flex;gap:2px;border:1px solid var(--line);border-radius:9px;background:#efefe7;padding:3px}.switch button{background:transparent;border:0;color:var(--muted);font-size:14px;border-radius:6px;padding:6px 13px;white-space:nowrap}.switch button[aria-pressed=true]{background:var(--ink);color:white}.question{font-size:18px;font-weight:650;background:#efeee4;padding:12px 18px;border-radius:9px;margin-bottom:12px;display:flex;align-items:baseline;gap:11px}.question small{font-size:13px;color:var(--muted);flex:none}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.card{--accent:var(--blue);--tint:var(--pale-blue);border:1px solid #c1cde2;background:#fcfdff;border-radius:14px;overflow:hidden;display:flex;flex-direction:column;min-width:0}.card.responses{--accent:var(--green);--tint:var(--pale-green);border-color:#bdd4c5;background:#fbfefb}.card-head{padding:17px 20px 14px;background:var(--tint);border-bottom:1px solid color-mix(in srgb,var(--accent) 20%,white)}.card-head h3{display:flex;align-items:center;gap:10px;font-size:23px;line-height:1.4;letter-spacing:-.035em;color:var(--accent)}.icon{position:relative;display:inline-block;width:21px;height:16px;border:2px solid currentColor;border-radius:5px}.icon:after{content:"";position:absolute;bottom:-4px;left:3px;width:5px;height:5px;background:var(--tint);border:solid currentColor;border-width:0 0 2px 2px;transform:skewY(-30deg)}.responses .icon{height:15px;border-radius:3px;box-shadow:3px -3px 0 var(--tint),4px -4px 0 currentColor}.responses .icon:after{display:none}.endpoint{font:12px var(--mono);color:var(--accent);margin-top:5px}.card-body{padding:18px 20px 14px;flex:1}.flow{list-style:none;margin:0;padding:0}.flow li{display:grid;grid-template-columns:55px 1fr;gap:10px;position:relative;padding:0 0 14px}.flow li:last-child{padding-bottom:0}.flow b{font-size:13px;color:var(--accent);padding-top:1px}.flow p{font-size:15px}.flow small{display:block;color:var(--muted);font:12px/1.6 var(--mono);overflow-wrap:anywhere}.takeaway{margin-top:16px;padding-top:12px;border-top:1px dashed var(--line);font-size:14px;color:var(--muted)}details summary{font-size:14px;font-weight:650}details.code{margin:0 20px 16px;color:var(--accent)}pre{margin:9px 0;padding:14px;background:#1d302d;color:#e8f4e6;border-radius:8px;overflow:auto;font:13px/1.6 var(--mono);tab-size:2}.code p{font-size:12px;color:var(--muted);margin-top:12px}.below{padding-top:28px;border-top:1px solid var(--line)}.lede{margin:10px 0 19px;color:var(--muted)}.upgrades{display:grid;grid-template-columns:repeat(3,1fr);gap:24px}.upgrade{border-top:3px solid #428168;padding-top:13px}.upgrade h3{font-size:19px}.upgrade p{font-size:15px;margin-top:7px}.upgrade code,td code{font:13px var(--mono);overflow-wrap:anywhere}.upgrade code{display:block;color:var(--green);margin-top:10px}.parameters{width:100%;border-collapse:collapse;table-layout:fixed;font-size:15px}th,td{text-align:left;padding:11px 13px;border-bottom:1px solid var(--line);vertical-align:top}thead th{background:#eeefe7;font-size:14px}thead th:nth-child(2){color:var(--blue)}thead th:nth-child(3){color:var(--green)}tbody th{font-weight:600}td small{display:block;color:var(--muted);margin-top:3px}footer{border-top:1px solid var(--line);padding-block:18px 34px;display:flex;flex-wrap:wrap;gap:8px 20px;color:var(--muted);font-size:13px}.selection{border-left:3px solid var(--green);padding:7px 14px;margin-top:23px;background:#eef3e9;font-size:15px}
+@media(max-width:780px){.hero{grid-template-columns:1fr;gap:20px;padding:29px 0}.map{display:flex;gap:20px;padding:16px}.lane{flex:1;grid-template-columns:1fr auto;gap:2px}.lane span{grid-column:1/-1}.lane+.lane{margin:0;padding:0;border:0}.section-head{align-items:flex-start;flex-direction:column}.upgrades{gap:16px}.card-head,.card-body{padding-inline:14px}.flow li{grid-template-columns:1fr;gap:1px}.hero h1{font-size:clamp(37px,8vw,58px)}}
+@media(max-width:570px){nav{gap:10px}nav a,.brand{font-size:12px}header{min-height:56px}.pair,.upgrades{grid-template-columns:1fr}.flow li{grid-template-columns:50px 1fr;gap:8px}.switch{width:100%}.switch button{flex:1}.question{align-items:flex-start;font-size:16px}section{margin-bottom:34px}.parameters col:first-child{width:23%}th,td{padding:8px 5px}td code{font-size:12px}td small{font-size:12px}.upgrade{padding-top:8px}.upgrades{gap:20px}}
+</style>
+</head>
+<body>
+<header><div class="brand"><span aria-hidden="true">{ }</span> OpenAI 接口图解</div><nav aria-label="页内导航"><a href="#demo">看例子</a><a href="#upgrade">看区别</a><a href="#params">查参数</a></nav></header>
+<main>
+<div class="hero">
+<div><h1>Chat <small>与</small> Responses</h1><p>你在聊天框里打一句话，应用要怎么发给模型，又怎么拿到答案？双方约好的这套格式，就叫<strong>调用协议</strong>。下面拿逛博物馆这件小事试一遍。</p></div>
+<div class="map" aria-label="两种接口的输出对照"><div class="lane"><div><b>Chat</b><small>发去几条消息</small></div><i aria-hidden="true">→</i><span>收到助手消息</span></div><div class="lane"><div><b>Responses</b><small>发去问题或材料</small></div><i aria-hidden="true">→</i><span>收到一组结果</span></div></div>
+</div>
+<section id="demo">
+<div class="section-head"><h2>同一个问题，两种发法</h2><div class="switch" role="group" aria-label="选择对话场景"><button type="button" aria-pressed="true" data-case="first">问一句</button><button type="button" aria-pressed="false" data-case="follow">接着问</button><button type="button" aria-pressed="false" data-case="tool">查开放时间</button></div></div>
+<div aria-live="polite"><p class="question"><small>你问</small><span id="question"></span></p>
+<div class="pair"><article class="card" id="chat"><div class="card-head"><h3><i class="icon" aria-hidden="true"></i>Chat Completions</h3><div class="endpoint">POST /v1/chat/completions</div></div><div class="card-body"></div><details class="code"><summary>看请求和返回示例</summary><div></div></details></article>
+<article class="card responses" id="responses"><div class="card-head"><h3><i class="icon" aria-hidden="true"></i>Responses</h3><div class="endpoint">POST /v1/responses</div></div><div class="card-body"></div><details class="code"><summary>看请求和返回示例</summary><div></div></details></article></div></div>
+</section>
+<section class="below" id="upgrade"><h2>Responses 升级在哪儿？</h2><p class="lede">选一个两边都支持的模型，两边都能聊天，也都能请应用帮忙查数据。差别在于，应用要自己管多少事。</p>
+<div class="upgrades"><article class="upgrade"><h3>追问时，带上次的编号</h3><p>Chat 要由应用挑出相关聊天记录，再发一遍。Responses 可以引用上次保存的回复，让“如果我只有半小时呢”接得上前文。</p><code>previous_response_id</code></article>
+<article class="upgrade"><h3>查资料和说话，分开记</h3><p>Responses 把每件事单独列一项。应用能分清哪项是查资料的请求，哪项是查到的数据，哪项才是给你看的回答。</p><code>function_call · function_call_output · message</code></article>
+<article class="upgrade"><h3>查到哪一步，界面能看见</h3><p>开启内置文件搜索后，OpenAI 可以代查你接入的资料。打开实时推送，界面还能先显示“正在查资料”，再逐字显示回答。</p><code>file_search · stream</code></article></div>
+<p class="selection"><strong>怎么选？</strong> 已有应用用 Chat 做问答、翻译，可以继续用。新做一个要反复追问、还要查资料的助手，优先选 Responses。</p></section>
+<section class="below" id="params"><h2>想改什么，该填哪个参数？</h2><p class="lede">参数就是发给接口的设置。第一次试文字问答，先看前两行就够了。</p>
+<table class="parameters"><colgroup><col style="width:24%"><col><col></colgroup><thead><tr><th scope="col">你想做什么</th><th scope="col">Chat Completions</th><th scope="col">Responses</th></tr></thead><tbody>
+<tr><th scope="row">选模型</th><td><code>model</code><small>填模型名。</small></td><td><code>model</code><small>同样填模型名。</small></td></tr>
+<tr><th scope="row">提问题</th><td><code>messages</code><small>按顺序放消息，role 表示谁说的，content 是说了什么。</small></td><td><code>input</code><small>简单问题直接写一句话，也能传一组消息或工具结果。</small></td></tr>
+<tr><th scope="row">定回答风格</th><td><code>messages</code><small>放一条 developer 指令，例如“用一句话回答”。一些模型用 system。</small></td><td><code>instructions</code><small>单独写要求。用上次回复编号追问时，这项要求要再写一次。</small></td></tr>
+<tr><th scope="row">限制长度</th><td><code>max_completion_tokens</code></td><td><code>max_output_tokens</code></td></tr>
+<tr><td colspan="3"><small>两边都按 token 计数。可以把它理解成模型读写文字的小片段，和字数不一一对应。推理模型在内部推理时也会用掉这个额度。</small></td></tr>
+<tr><th scope="row">允许用工具</th><td><code>tools</code><small>告诉模型有哪些函数可用，例如查开放时间。</small></td><td><code>tools</code><small>能登记自己的函数，也能选内置工具，例如文件搜索。</small></td></tr>
+<tr><th scope="row">边生成边显示</th><td><code>stream: true</code><small>一小段一小段接收回复。</small></td><td><code>stream: true</code><small>按事件接收，能区分新增文字、工具进度和完成。</small></td></tr>
+<tr><th scope="row">换换说法</th><td colspan="2"><code>temperature</code><small>两边都用这个名字。调低后，回答的措辞通常更稳定。有些模型不支持调节。</small></td></tr>
+<tr><th scope="row">固定输出格式</th><td><code>response_format</code></td><td><code>text.format</code></td></tr>
+<tr><td colspan="3"><small>例如要求模型把“馆名”和“开放时间”分开填写，应用就能把它们直接放进表格。可用格式取决于模型。</small></td></tr>
+</tbody></table></section>
+</main><footer><b>OpenAI 官方文档</b><a href="https://developers.openai.com/api/docs/guides/migrate-to-responses">两种接口的区别 ↗</a><a href="https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create">Chat 参数 ↗</a><a href="https://developers.openai.com/api/reference/resources/responses/methods/create">Responses 参数 ↗</a></footer>
+<script>
+const firstQuestion = "第一次逛博物馆，先做什么？";
+const firstAnswer = "先拿一张导览图，挑一个最感兴趣的展厅。";
+const followQuestion = "如果我只有半小时呢？";
+const followAnswer = "只逛刚选的那个展厅，留五分钟往出口走。";
+const toolQuestion = "示例博物馆周日几点开门？";
+const model = "gpt-4.1";
+const userMessage = content => ({role:"user", content});
+const assistantMessage = content => ({role:"assistant", content});
+const history = [userMessage(firstQuestion), assistantMessage(firstAnswer)];
+const chatReply = text => ({choices:[{message:assistantMessage(text)}]});
+const responseReply = (text,id) => ({id, output:[{type:"message",role:"assistant",content:[{type:"output_text",text}]}]});
+const definition = {name:"get_hours",description:"查询示例博物馆在指定日期的开放时间",parameters:{type:"object",properties:{day:{type:"string"}},required:["day"],additionalProperties:false},strict:true};
+const call = {id:"call_1",type:"function",function:{name:"get_hours",arguments:JSON.stringify({day:"周日"})}};
+const result = '{"opens_at":"09:00"}';
+const finalAnswer = "示例博物馆周日上午 9 点开门。";
+const chatTool = {type:"function",function:definition};
+const toolMessage = userMessage(toolQuestion);
+const toolAssistant = {role:"assistant",content:null,tool_calls:[call]};
+const scenarios = {
+  first:{
+    question:firstQuestion,
+    chat:{
+      steps:[["发过去","把问题放进一条消息，标上“用户说的”。","messages → role: user"],["拿回来",firstAnswer,"choices[0].message.content"]],
+      note:"Chat 围绕消息工作。应用取出助手说的那段文字，就能显示在聊天框里。",
+      examples:[["请求正文",{model,messages:[userMessage(firstQuestion)]}],["返回节选",chatReply(firstAnswer)]]
+    },
+    responses:{
+      steps:[["发过去","把问题原样放进 input，一句话就够。","input"],["拿回来",firstAnswer,"output → message → output_text"]],
+      note:"这次只有一项结果，就是文字回答。接口还给这次回复一个编号，追问时可以用。",
+      examples:[["请求正文",{model,input:firstQuestion,store:true}],["返回节选（编号为示意）",responseReply(firstAnswer,"resp_1")]]
+    }
+  },
+  follow:{
+    question:followQuestion,
+    chat:{
+      steps:[["带前文","上次的问题 → 助手建议先拿导览图、选展厅。","messages[0] · messages[1]"],["再发问",followQuestion,"messages[2]"],["拿回来",followAnswer,"choices[0].message.content"]],
+      note:"只发“如果我只有半小时呢”，模型就缺了“逛博物馆”这个背景。",
+      examples:[["请求正文",{model,messages:[...history,userMessage(followQuestion)]}],["返回节选",chatReply(followAnswer)]]
+    },
+    responses:{
+      steps:[["带编号","引用刚才那条已保存的回复。","previous_response_id: resp_1"],["再发问",followQuestion,"input"],["拿回来",followAnswer,"output → message → output_text"]],
+      note:"这样省了重发历史的代码。之前的对话仍占用输入额度。",
+      examples:[["请求正文（换成上轮返回的真实编号）",{model,previous_response_id:"resp_1",input:followQuestion}],["返回节选",responseReply(followAnswer,"resp_2")]]
+    }
+  },
+  tool:{
+    question:toolQuestion,
+    chat:{
+      steps:[["模型提议","调用查开放时间的函数，日期填“周日”。","assistant → tool_calls"],["应用去查","用自己的程序查询，再把 09:00 作为工具消息发回去。","role: tool · tool_call_id"],["模型回答",finalAnswer,"assistant → content"]],
+      note:"工具请求放在助手消息里。应用用调用编号，把查到的时间对上这次请求。这里的时间是演示数据。",
+      examples:[["第一次请求，登记函数",{model,messages:[toolMessage],tools:[chatTool]}],["模型要求调用函数（返回节选）",{choices:[{message:toolAssistant}]}],["应用查完，第二次请求",{model,messages:[toolMessage,toolAssistant,{role:"tool",tool_call_id:"call_1",content:result}],tools:[chatTool]}],["最终返回节选",chatReply(finalAnswer)]]
+    },
+    responses:{
+      steps:[["模型提议","返回单独一项，写清要调哪个函数、传什么值。","function_call"],["应用去查","查到 09:00，把结果和同一个调用编号一起发回去。","function_call_output · call_id"],["模型回答",finalAnswer,"message → output_text"]],
+      note:"自己的函数仍由应用执行。模型发出的调用、应用送回的结果、最后的回答，各有各的类型。",
+      examples:[["第一次请求，登记函数",{model,input:toolQuestion,tools:[{type:"function",...definition}],store:true}],["模型要求调用函数（返回节选）",{id:"resp_3",output:[{type:"function_call",name:"get_hours",arguments:call.function.arguments,call_id:"call_1"}]}],["应用查完，第二次请求",{model,previous_response_id:"resp_3",input:[{type:"function_call_output",call_id:"call_1",output:result}],tools:[{type:"function",...definition}]}],["最终返回节选",responseReply(finalAnswer,"resp_4")]]
+    }
+  }
+};
+function element(tag,text) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  return node;
+}
+function showScenario(key) {
+  const scenario = scenarios[key];
+  document.querySelector("#question").textContent = scenario.question;
+  for (const name of ["chat","responses"]) {
+    const card = document.getElementById(name);
+    const data = scenario[name];
+    const flow = document.createElement("ol");
+    flow.className = "flow";
+    for (const [label, text, field] of data.steps) {
+      const item = document.createElement("li");
+      const description = element("p",text);
+      description.append(element("small",field));
+      item.append(element("b",label),description);
+      flow.append(item);
+    }
+    const note = element("p",data.note);
+    note.className = "takeaway";
+    card.querySelector(".card-body").replaceChildren(flow,note);
+    const details = card.querySelector("details");
+    details.open = false;
+    const examples = document.createDocumentFragment();
+    for (const [label,object] of data.examples) {
+      examples.append(element("p",label),element("pre",JSON.stringify(object,null,2)));
+    }
+    details.querySelector("div").replaceChildren(examples);
+  }
+  for (const button of document.querySelectorAll("[data-case]")) {
+    button.setAttribute("aria-pressed",String(button.dataset.case === key));
+  }
+}
+for (const button of document.querySelectorAll("[data-case]")) {
+  button.addEventListener("click",() => showScenario(button.dataset.case));
+}
+showScenario("first");
+</script>
+</body></html>

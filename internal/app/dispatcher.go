@@ -1,6 +1,6 @@
 // Package app wires the new runtime.Agent to ori's existing surfaces:
-// channels, TUI, cron, heartbeat, subagents. The dispatcher in this file is
-// the one object every legacy integration talks to.
+// channels, TUI, cron, subagents. The dispatcher in this file is
+// the one object every integration talks to.
 //
 // Responsibilities:
 //
@@ -18,9 +18,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ori/internal/bus"
@@ -30,35 +30,32 @@ import (
 	"ori/internal/session"
 	"ori/internal/skills"
 	"ori/internal/tool"
-	legacytools "ori/internal/tools"
+	"ori/internal/tools/mcp"
 )
 
 // Dispatcher is the glue between bus-driven inputs and a runtime.Agent.
 // It owns per-session cancellation, command routing, and event translation.
 //
-// One Dispatcher per App. Agent instances are created per inbound turn so
-// each session can have its own transcript snapshot; the cost of
-// runtime.New is modest and this keeps concurrent sessions isolated.
+// Each conversation can reuse its agent for 30 minutes after a completed run.
 type Dispatcher struct {
-	bus          bus.MessageBus
-	sessionStore session.SessionStore
-	toolRegistry tool.Registry
-	streamFn     llm.StreamFn
-	model        llm.Model
-	temperature  float64
-	maxTokens    int
-	commands     map[string]Command
-	skillLoader  *skills.SkillLoader
-	management   *ManagementService
-	mcpManager   *legacytools.MCPManager
+	deliver          func(context.Context, bus.OutboundMessage) error
+	bus              bus.MessageBus
+	sessionStore     session.SessionStore
+	toolRegistry     tool.Registry
+	settings         atomic.Pointer[AgentSettings]
+	agents           map[string]*sessionAgent
+	agentIdleTimeout time.Duration
+	commands         map[string]Command
+	skillLoader      *skills.SkillLoader
+	management       *ManagementService
+	mcpManager       *mcp.MCPManager
 
-	enableReasoning bool
-	reasoningEffort string
 	reasoningStates sync.Map // sessionKey -> bool
 
-	// running tracks the active agent per session so we can abort/steer.
-	mu      sync.Mutex
-	running map[string]*activeRun
+	// running tracks the latest run reserved for each session.
+	mu             sync.Mutex
+	running        map[string]*activeRun
+	inboundWorkers sync.WaitGroup
 
 	// runtime event fan-out: every listener sees every Agent's events,
 	// filtered by SessionID on the subscriber side.
@@ -69,49 +66,40 @@ type Dispatcher struct {
 	// startTime is set by Run; exposed through Status.
 	startTime time.Time
 
-	// systemPrompt is computed once at construction and passed to every
-	// spawned Agent. Callers can tweak it via SetSystemPrompt before Run.
-	systemPrompt string
-
-	// transformContext is chained into every Agent so memory / runtime
-	// metadata gets injected without the command surface caring.
-	transformContext runtime.TransformContext
-
 	// subagent provides the spawn tool's backing implementation. May be nil.
 	subagents SubagentSpawner
 }
 
 type activeRun struct {
-	agent  *runtime.Agent
-	cancel context.CancelFunc
+	reusable  *sessionAgent // published to the idle cache only after this run finishes
+	ctx       context.Context
+	previous  *activeRun
+	route     bus.Origin
+	accepting bool
+	agent     *runtime.Agent
+	pending   []runtime.AgentMessage
+	done      chan struct{}
+	cancel    context.CancelFunc
 }
 
 // CommandHandler adapts simple text commands into the metadata-aware registry.
 type CommandHandler func(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (string, error)
 
-// DispatcherOptions bundles what New needs.
+// DispatcherOptions configures a dispatcher and its initial agent settings.
 type DispatcherOptions struct {
-	Bus              bus.MessageBus
-	SessionStore     session.SessionStore
-	ToolRegistry     tool.Registry
-	StreamFn         llm.StreamFn
-	Model            llm.Model
-	Temperature      float64
-	MaxTokens        int
-	EnableReasoning  bool
-	ReasoningEffort  string
-	SkillLoader      *skills.SkillLoader
-	Management       *ManagementService
-	MCPManager       *legacytools.MCPManager
-	SystemPrompt     string
-	TransformContext runtime.TransformContext
-	Subagents        SubagentSpawner
+	Deliver      func(context.Context, bus.OutboundMessage) error
+	Bus          bus.MessageBus
+	SessionStore session.SessionStore
+	ToolRegistry tool.Registry
+	SkillLoader  *skills.SkillLoader
+	Management   *ManagementService
+	MCPManager   *mcp.MCPManager
+	Subagents    SubagentSpawner
+	Settings     AgentSettings
 }
 
-// SubagentSpawner is the surface the spawn tool needs. Defined here so
-// Dispatcher can hand it to agents without importing the concrete type.
+// SubagentSpawner provides session-scoped control of background tasks.
 type SubagentSpawner interface {
-	Spawn(ctx context.Context, task, label, originChannel, originChatID, sessionKey string) string
 	CancelBySession(sessionKey string) int
 	GetRunningCount() int
 }
@@ -119,101 +107,31 @@ type SubagentSpawner interface {
 // NewDispatcher builds a Dispatcher with the default command set.
 func NewDispatcher(opts DispatcherOptions) *Dispatcher {
 	d := &Dispatcher{
+		deliver:          opts.Deliver,
 		bus:              opts.Bus,
 		sessionStore:     opts.SessionStore,
 		toolRegistry:     opts.ToolRegistry,
-		streamFn:         opts.StreamFn,
-		model:            opts.Model,
-		temperature:      opts.Temperature,
-		maxTokens:        opts.MaxTokens,
-		enableReasoning:  opts.EnableReasoning,
-		reasoningEffort:  opts.ReasoningEffort,
+		agents:           map[string]*sessionAgent{},
+		agentIdleTimeout: 30 * time.Minute,
 		skillLoader:      opts.SkillLoader,
 		management:       opts.Management,
-		mcpManager:       opts.MCPManager,
-		systemPrompt:     opts.SystemPrompt,
-		transformContext: opts.TransformContext,
 		subagents:        opts.Subagents,
+		mcpManager:       opts.MCPManager,
 		commands:         map[string]Command{},
 		running:          map[string]*activeRun{},
 		runtimeListeners: map[int]func(runtime.Event){},
 	}
+	d.settings.Store(&opts.Settings)
 	RegisterDefaultCommands(d)
 	return d
 }
-
-// RegisterCommand adds or replaces a slash command handler.
-func (d *Dispatcher) RegisterCommand(name string, h CommandHandler) {
-	d.RegisterSlashCommand(Command{
-		Name:  name,
-		Scope: CommandScopeApp,
-		Handler: func(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
-			text, err := h(ctx, d, args, inbound)
-			if err != nil {
-				return nil, err
-			}
-			return &CommandResult{Text: text}, nil
-		},
-	})
-}
-
-// RegisterSlashCommand adds or replaces a slash command and its aliases.
-func (d *Dispatcher) RegisterSlashCommand(cmd Command) {
-	cmd.Name = strings.TrimPrefix(strings.TrimSpace(cmd.Name), "/")
-	if cmd.Name == "" {
-		return
-	}
-	if cmd.Scope == "" {
-		cmd.Scope = CommandScopeApp
-	}
-	d.commands[cmd.Name] = cmd
-	for _, alias := range cmd.Aliases {
-		alias = strings.TrimPrefix(strings.TrimSpace(alias), "/")
-		if alias == "" {
-			continue
-		}
-		aliasCmd := cmd
-		aliasCmd.Name = alias
-		d.commands[alias] = aliasCmd
-	}
-}
-
-// ListCommands returns registered slash commands plus dynamic skill commands.
-func (d *Dispatcher) ListCommands() []Command {
-	seen := map[string]bool{}
-	out := make([]Command, 0, len(d.commands))
-	for _, cmd := range d.commands {
-		if seen[cmd.Name] {
-			continue
-		}
-		seen[cmd.Name] = true
-		out = append(out, cmd)
-	}
-	for _, cmd := range skillCommands(d.skillLoader) {
-		if seen[cmd.Name] {
-			continue
-		}
-		seen[cmd.Name] = true
-		out = append(out, cmd)
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
-// SetSystemPrompt updates the prompt passed to newly created agents.
-func (d *Dispatcher) SetSystemPrompt(p string) { d.systemPrompt = p }
-
-// SetTransformContext updates the transform-context hook used by new agents.
-func (d *Dispatcher) SetTransformContext(fn runtime.TransformContext) { d.transformContext = fn }
 
 // ReasoningEnabled reports the effective reasoning flag for a session.
 func (d *Dispatcher) ReasoningEnabled(sessionKey string) bool {
 	if v, ok := d.reasoningStates.Load(sessionKey); ok {
 		return v.(bool)
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.enableReasoning
+	return d.settings.Load().EnableReasoning
 }
 
 // SetReasoning overrides the reasoning flag for a session.
@@ -257,27 +175,11 @@ func (d *Dispatcher) fanoutRuntimeEvent(e runtime.Event) {
 
 // Model returns the default model the dispatcher will use.
 func (d *Dispatcher) Model() llm.Model {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.model
+	return d.settings.Load().Model
 }
 
 // Management returns the app management service, when configured.
 func (d *Dispatcher) Management() *ManagementService { return d.management }
-
-// ApplyRuntimeSettings updates settings used by newly-created agents.
-func (d *Dispatcher) ApplyRuntimeSettings(streamFn llm.StreamFn, model llm.Model, enableReasoning bool, reasoningEffort string, temperature float64, maxTokens int) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if streamFn != nil {
-		d.streamFn = streamFn
-	}
-	d.model = model
-	d.enableReasoning = enableReasoning
-	d.reasoningEffort = reasoningEffort
-	d.temperature = temperature
-	d.maxTokens = maxTokens
-}
 
 // Bus returns the dispatcher's message bus. Used by CLI / channels that need
 // to publish inbound or consume outbound without holding the whole App.
@@ -298,29 +200,104 @@ func (d *Dispatcher) ActiveCount() int {
 }
 
 // Session returns the session for a session key (creates on demand).
-func (d *Dispatcher) Session(key string) *session.Session {
+func (d *Dispatcher) Session(key string) (*session.Session, error) {
 	return d.sessionStore.GetOrCreate(key)
 }
 
 // ResetSession clears the transcript for a session.
-func (d *Dispatcher) ResetSession(key string) {
-	sess := d.sessionStore.GetOrCreate(key)
-	sess.Messages = nil
-	sess.LastConsolidated = 0
-	_ = d.sessionStore.Save(sess)
+func (d *Dispatcher) ResetSession(key string) error {
+	run, _ := d.reserveRun(context.Background(), key, true)
+	defer d.finishRun(key, run)
+	return d.resetReservedSession(key, run)
+}
+
+func (d *Dispatcher) resetReservedSession(key string, run *activeRun) error {
+	if run.previous != nil {
+		<-run.previous.done
+	}
+	if err := d.sessionStore.Reset(key); err != nil {
+		return err
+	}
+	d.takeIdleAgent(key)
+	return nil
 }
 
 // AbortSession cancels the in-flight agent for a session. Returns true
 // if a cancellation happened.
 func (d *Dispatcher) AbortSession(key string) bool {
 	d.mu.Lock()
-	run, ok := d.running[key]
-	d.mu.Unlock()
-	if !ok {
-		return false
+	defer d.mu.Unlock()
+	run := d.running[key]
+	for p := run; p != nil; p = p.previous {
+		p.cancel()
 	}
+	return run != nil
+}
+
+// reserveRun establishes session order before the inbound loop dispatches work.
+// Resets cancel outstanding work. Direct calls wait for idle.
+func (d *Dispatcher) reserveRun(ctx context.Context, key string, interrupt bool) (*activeRun, error) {
+	for {
+		d.mu.Lock()
+		previous := d.running[key]
+		if previous == nil || interrupt {
+			runCtx, cancel := context.WithCancel(ctx)
+			run := &activeRun{ctx: runCtx, cancel: cancel, done: make(chan struct{})}
+			if previous != nil {
+				for p := previous; p != nil; p = p.previous {
+					p.cancel()
+				}
+				run.previous = previous
+			}
+			d.running[key] = run
+			d.mu.Unlock()
+			return run, nil
+		}
+		d.mu.Unlock()
+		select {
+		case <-previous.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// takeIdleAgent transfers ownership to the session's reserved run.
+func (d *Dispatcher) takeIdleAgent(key string) *sessionAgent {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry := d.agents[key]
+	if entry != nil {
+		delete(d.agents, key)
+		entry.timer.Stop()
+		if !time.Now().Before(entry.expires) {
+			return nil
+		}
+	}
+	return entry
+}
+
+func (d *Dispatcher) finishRun(key string, run *activeRun) {
 	run.cancel()
-	return true
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if entry := run.reusable; entry != nil {
+		entry.expires = time.Now().Add(d.agentIdleTimeout)
+		entry.timer = time.AfterFunc(d.agentIdleTimeout, func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.agents[key] == entry {
+				delete(d.agents, key)
+			}
+		})
+		d.agents[key] = entry
+		run.reusable = nil
+	}
+	if d.running[key] == run {
+		delete(d.running, key)
+	}
+	run.previous = nil
+	close(run.done)
 }
 
 // Run consumes inbound messages until ctx is cancelled. It blocks.
@@ -329,6 +306,17 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 	d.startTime = time.Now()
 	d.mu.Unlock()
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() {
+		d.inboundWorkers.Wait()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, entry := range d.agents {
+			entry.timer.Stop()
+		}
+		clear(d.agents)
+	}()
+	defer cancel()
 	inbound := d.bus.ConsumeInbound()
 	slog.Info("dispatcher started, waiting for inbound messages")
 
@@ -357,289 +345,99 @@ func (d *Dispatcher) ProcessDirect(ctx context.Context, content, sessionKey, cha
 		Content:    content,
 		SessionKey: sessionKey,
 	}
-	return d.runTurn(ctx, msg)
+	msg.SessionKey = msg.EffectiveSessionKey()
+	run, err := d.reserveRun(ctx, msg.SessionKey, false)
+	if err != nil {
+		return nil, err
+	}
+	defer d.finishRun(msg.SessionKey, run)
+	return d.runTurn(run, msg)
 }
 
 // handleInbound dispatches commands or runs a turn and publishes the result.
 func (d *Dispatcher) handleInbound(ctx context.Context, inbound bus.InboundMessage) {
-	if strings.HasPrefix(inbound.Content, "/") {
-		if result, handled := d.ExecuteCommand(ctx, inbound.Content, inbound); handled {
+	inbound.SessionKey = inbound.EffectiveSessionKey()
+	if !inbound.Background && strings.HasPrefix(inbound.Content, "/") {
+		if result, handled := d.runCommand(ctx, inbound.Content, inbound); handled {
+			if result != nil && result.ResetSession {
+				run, _ := d.reserveRun(ctx, inbound.SessionKey, true)
+				d.inboundWorkers.Add(1)
+				go func() {
+					defer d.inboundWorkers.Done()
+					defer d.finishRun(inbound.SessionKey, run)
+					if err := d.resetReservedSession(inbound.SessionKey, run); err != nil {
+						result = &CommandResult{Text: fmt.Sprintf("Could not reset session: %v", err)}
+					}
+					if out := d.outboundFromCommandResult(inbound, result); out != nil {
+						d.publish(ctx, *out)
+					}
+				}()
+				return
+			}
 			if result != nil && result.PromptReplacement != "" {
 				inbound.Content = result.PromptReplacement
 			} else {
 				if out := d.outboundFromCommandResult(inbound, result); out != nil {
-					d.bus.PublishOutbound(*out)
+					d.publish(ctx, *out)
 				}
 				return
 			}
 		}
 	}
 
-	// Cancel any prior run for this session before starting a new turn.
-	d.AbortSession(inbound.SessionKey)
-
+	route := bus.Origin{Channel: inbound.Channel, ChatID: inbound.ChatID, SessionKey: inbound.SessionKey, SenderID: inbound.SenderID}
+	d.mu.Lock()
+	previous := d.running[inbound.SessionKey]
+	if !inbound.Background && previous != nil && previous.accepting && previous.route == route && previous.ctx.Err() == nil {
+		msg := userPrompt(inbound.Content)
+		if previous.agent != nil {
+			previous.agent.Steer(msg)
+		} else {
+			previous.pending = append(previous.pending, msg)
+		}
+		d.mu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	run := &activeRun{ctx: runCtx, cancel: cancel, done: make(chan struct{}), previous: previous, route: route, accepting: !inbound.Background}
+	d.running[inbound.SessionKey] = run
+	d.mu.Unlock()
+	d.inboundWorkers.Add(1)
 	go func() {
-		out, err := d.runTurn(ctx, inbound)
+		defer d.inboundWorkers.Done()
+		defer d.finishRun(inbound.SessionKey, run)
+		if run.previous != nil {
+			<-run.previous.done
+		}
+		if run.ctx.Err() != nil {
+			return
+		}
+		out, err := d.runTurn(run, inbound)
 		if err != nil {
 			slog.Error("dispatcher: runTurn failed", "error", err, "session", inbound.SessionKey)
 			// Format error for user and publish as outbound message
 			userMsg := errors.FormatUserMessage(err)
-			d.bus.PublishOutbound(bus.OutboundMessage{
-				Channel: inbound.Channel,
-				ChatID:  inbound.ChatID,
-				Content: userMsg,
-				ReplyTo: inbound.SenderID,
+			d.publish(ctx, bus.OutboundMessage{
+				SessionKey: inbound.SessionKey,
+				Channel:    inbound.Channel,
+				ChatID:     inbound.ChatID,
+				Content:    userMsg,
+				ReplyTo:    inbound.SenderID,
 			})
 			return
 		}
 		if out != nil {
-			d.bus.PublishOutbound(*out)
+			d.publish(ctx, *out)
 		}
 	}()
 }
 
-// ExecuteCommand parses and executes a slash command. It returns handled=false
-// when the input is not a registered command and not a dynamic skill command.
-func (d *Dispatcher) ExecuteCommand(ctx context.Context, content string, inbound bus.InboundMessage) (*CommandResult, bool) {
-	if !strings.HasPrefix(content, "/") {
-		return nil, false
-	}
-	parts := splitCommand(content)
-	cmd := strings.TrimPrefix(parts[0], "/")
-	args := ""
-	if len(parts) > 1 {
-		args = parts[1]
-	}
-	if strings.HasPrefix(cmd, "skill:") {
-		return d.executeSkillCommand(content), true
-	}
-	command, ok := d.commands[cmd]
-	if !ok {
-		return nil, false
-	}
-	if command.Handler == nil {
-		return nil, false
-	}
-	resp, err := command.Handler(ctx, d, args, inbound)
-	if err != nil {
-		slog.Error("dispatcher: command error", "cmd", cmd, "error", err)
-		return &CommandResult{Text: errors.FormatUserMessage(err)}, true
-	}
-	return resp, true
-}
-
-func (d *Dispatcher) executeSkillCommand(content string) *CommandResult {
-	expanded, ok := skills.ExpandSkillCommand(d.skillLoader, content)
-	if !ok {
-		name := strings.TrimPrefix(splitCommand(content)[0], "/skill:")
-		return &CommandResult{Text: fmt.Sprintf("Unknown skill: %s", name)}
-	}
-	return &CommandResult{PromptReplacement: expanded}
-}
-
-func (d *Dispatcher) outboundFromCommandResult(inbound bus.InboundMessage, result *CommandResult) *bus.OutboundMessage {
-	if result == nil {
-		return nil
-	}
-	content := result.Text
-	if content == "" {
-		content = result.Markdown
-	}
-	if content == "" && result.Status != "" {
-		content = result.Status
-	}
-	if content == "" {
-		return nil
-	}
-	return &bus.OutboundMessage{
-		Channel: inbound.Channel,
-		ChatID:  inbound.ChatID,
-		Content: content,
-		ReplyTo: inbound.SenderID,
-	}
-}
-
-// runTurn creates an Agent, primes it with session history, wires the event
-// translator, drives the prompt to completion, and returns the outbound
-// payload for channels.
-func (d *Dispatcher) runTurn(parent context.Context, inbound bus.InboundMessage) (*bus.OutboundMessage, error) {
-	sess := d.sessionStore.GetOrCreate(inbound.SessionKey)
-	settings := d.runtimeSettings(inbound.SessionKey)
-
-	// Append the user message to the persistent transcript. We do it here
-	// (instead of inside the agent event listener) so subsequent turns in
-	// the same session can read this message before the agent finishes.
-	userMsg := session.Message{Role: "user", Content: inbound.Content}
-	sess.Messages = append(sess.Messages, userMsg)
-	_ = d.sessionStore.AppendMessage(sess, userMsg)
-
-	// Build the AgentMessage history from session history.
-	history := messagesFromSession(sess)
-
-	a, err := runtime.New(runtime.Options{
-		SystemPrompt:     d.systemPrompt,
-		Model:            settings.model,
-		ThinkingLevel:    settings.thinkingLevel,
-		Temperature:      settings.temperature,
-		MaxTokens:        settings.maxTokens,
-		Tools:            d.toolsForTurn(inbound.Content),
-		InitialHistory:   history[:len(history)-1], // exclude the just-appended user msg; it's the prompt
-		StreamFn:         settings.streamFn,
-		TransformContext: d.transformContext,
-		SessionID:        inbound.SessionKey,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("runtime.New: %w", err)
-	}
-
-	ctx, cancel := context.WithCancel(parent)
-	d.mu.Lock()
-	d.running[inbound.SessionKey] = &activeRun{agent: a, cancel: cancel}
-	d.mu.Unlock()
-	defer func() {
-		d.mu.Lock()
-		if r, ok := d.running[inbound.SessionKey]; ok && r.agent == a {
-			delete(d.running, inbound.SessionKey)
+func (d *Dispatcher) publish(ctx context.Context, msg bus.OutboundMessage) {
+	if d.deliver != nil {
+		if err := d.deliver(ctx, msg); err != nil {
+			slog.Warn("could not deliver reply", "channel", msg.Channel, "error", err)
 		}
-		d.mu.Unlock()
-		cancel()
-	}()
-
-	// Subscribe to runtime events: a final collector grabs the assistant's
-	// final text/reasoning at agent_end so we can publish one OutboundMessage
-	// for channels, a transcript persister writes each completed assistant/
-	// tool-result message back into session state (so cancellations preserve
-	// intermediate progress), and a fan-out lets modern subscribers (the TUI)
-	// observe the raw stream.
-	final := newFinalCollector()
-	unsubFinal := a.Subscribe(final.handle)
-	defer unsubFinal()
-
-	persister := newTranscriptPersister(sess, d.sessionStore)
-	unsubPersist := a.Subscribe(persister.handle)
-	defer unsubPersist()
-
-	unsubFanout := a.Subscribe(func(e runtime.Event) {
-		if e.SessionID == "" {
-			e.SessionID = inbound.SessionKey
-		}
-		d.fanoutRuntimeEvent(e)
-	})
-	defer unsubFanout()
-
-	// The prompt is just the user message we already appended.
-	promptMsg := history[len(history)-1]
-	promptErr := a.Prompt(ctx, promptMsg)
-
-	// Flush any remaining writes (the persister coalesces saves to avoid
-	// thrashing the session file during bursty turns).
-	persister.flush()
-
-	finalText, finalReasoning := final.Result()
-
-	if promptErr != nil {
-		return nil, promptErr
+		return
 	}
-
-	if finalText == "" && finalReasoning == "" {
-		return nil, nil
-	}
-	return &bus.OutboundMessage{
-		Channel:   inbound.Channel,
-		ChatID:    inbound.ChatID,
-		Content:   finalText,
-		ReplyTo:   inbound.SenderID,
-		Reasoning: finalReasoning,
-		Metadata: map[string]any{
-			bus.OutboundMetadataAgentEventFinal: true,
-		},
-	}, nil
-}
-
-func (d *Dispatcher) toolsForTurn(userText string) []tool.AgentTool {
-	base := d.toolRegistry.All()
-	if d.mcpManager == nil {
-		return base
-	}
-	const dynamicMCPToolLimit = 8
-	dynamic := d.mcpManager.RelevantDirectTools(userText, dynamicMCPToolLimit)
-	if len(dynamic) == 0 {
-		return base
-	}
-	out := make([]tool.AgentTool, 0, len(base)+len(dynamic))
-	seen := map[string]bool{}
-	for _, item := range base {
-		if item == nil {
-			continue
-		}
-		seen[item.Name()] = true
-		out = append(out, item)
-	}
-	for _, item := range dynamic {
-		if item == nil || seen[item.Name()] {
-			continue
-		}
-		seen[item.Name()] = true
-		out = append(out, item)
-	}
-	return out
-}
-
-// thinkingLevelFor returns the reasoning level string for a session.
-func (d *Dispatcher) thinkingLevelFor(sessionKey string) string {
-	if d.ReasoningEnabled(sessionKey) {
-		d.mu.Lock()
-		effort := d.reasoningEffort
-		d.mu.Unlock()
-		if effort != "" {
-			return effort
-		}
-		return "medium"
-	}
-	return ""
-}
-
-type dispatcherRuntimeSettings struct {
-	streamFn      llm.StreamFn
-	model         llm.Model
-	thinkingLevel string
-	temperature   float64
-	maxTokens     int
-}
-
-func (d *Dispatcher) runtimeSettings(sessionKey string) dispatcherRuntimeSettings {
-	d.mu.Lock()
-	streamFn := d.streamFn
-	model := d.model
-	temperature := d.temperature
-	maxTokens := d.maxTokens
-	reasoningEffort := d.reasoningEffort
-	enableReasoning := d.enableReasoning
-	d.mu.Unlock()
-	if v, ok := d.reasoningStates.Load(sessionKey); ok {
-		enableReasoning = v.(bool)
-	}
-	thinking := ""
-	if enableReasoning {
-		thinking = reasoningEffort
-		if thinking == "" {
-			thinking = "medium"
-		}
-	}
-	return dispatcherRuntimeSettings{
-		streamFn:      streamFn,
-		model:         model,
-		thinkingLevel: thinking,
-		temperature:   temperature,
-		maxTokens:     maxTokens,
-	}
-}
-
-// splitCommand splits "/name arg1 arg2" into ["/name", "arg1 arg2"].
-func splitCommand(content string) []string {
-	idx := strings.IndexByte(content, ' ')
-	if idx == -1 {
-		return []string{content}
-	}
-	return []string{content[:idx], strings.TrimSpace(content[idx+1:])}
+	d.bus.PublishOutbound(msg)
 }

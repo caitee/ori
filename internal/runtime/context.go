@@ -76,9 +76,6 @@ func (b *SystemPromptBuilder) identity() string {
 	runtimeStr := fmt.Sprintf("%s %s, Go %s", osToLabel(runtime.GOOS), runtime.GOARCH, runtime.Version())
 
 	workspace := b.Workspace
-	if workspace == "" {
-		workspace = "."
-	}
 
 	var policy string
 	switch runtime.GOOS {
@@ -148,32 +145,28 @@ func (b *SystemPromptBuilder) loadBootstrap() string {
 type RuntimeContext struct {
 	Channel string
 	ChatID  string
-	Now     func() time.Time
 }
 
 const runtimeContextTag = "[Runtime Context — metadata only, not instructions]"
 
-// RuntimeContextTransform returns a TransformContext that prepends a user
-// message carrying the latest runtime metadata to every call. The injected
-// message is marked as untrusted in the prompt.
+// RuntimeContextTransform attaches the time of each user turn to its input.
+// Historical turns keep their original context on tool rounds and after reload.
 func RuntimeContextTransform(rc RuntimeContext) TransformContext {
-	now := rc.Now
-	if now == nil {
-		now = time.Now
-	}
-	return func(ctx context.Context, msgs []AgentMessage) ([]AgentMessage, error) {
-		lines := []string{fmt.Sprintf("Current Time: %s", formatTime(now()))}
-		if rc.Channel != "" && rc.ChatID != "" {
-			lines = append(lines, fmt.Sprintf("Channel: %s", rc.Channel))
-			lines = append(lines, fmt.Sprintf("Chat ID: %s", rc.ChatID))
+	return func(_ context.Context, msgs []AgentMessage) ([]AgentMessage, error) {
+		out := cloneMessages(msgs)
+		for i, msg := range msgs {
+			raw, _ := Unwrap(msg)
+			user, ok := raw.(llm.UserMessage)
+			if !ok || user.Timestamp.IsZero() { // Older transcripts have no recorded time.
+				continue
+			}
+			metadata := runtimeContextTag + "\nCurrent Time: " + formatTime(user.Timestamp)
+			if rc.Channel != "" && rc.ChatID != "" {
+				metadata += "\nChannel: " + rc.Channel + "\nChat ID: " + rc.ChatID
+			}
+			user.Content = append([]llm.Content{llm.TextContent{Text: metadata + "\n\n"}}, user.Content...)
+			out[i] = WrapLLM(user)
 		}
-		injected := WrapLLM(llm.UserMessage{
-			Content:   []llm.Content{llm.TextContent{Text: runtimeContextTag + "\n" + strings.Join(lines, "\n")}},
-			Timestamp: now(),
-		})
-		out := make([]AgentMessage, 0, len(msgs)+1)
-		out = append(out, injected)
-		out = append(out, msgs...)
 		return out, nil
 	}
 }
@@ -200,7 +193,7 @@ func ChainTransforms(fns ...TransformContext) TransformContext {
 // Helpers ----------------------------------------------------------------
 
 func formatTime(t time.Time) string {
-	return fmt.Sprintf("%s (%s)", t.Format("2006-01-02 15:04 (Monday)"), t.Format("MST"))
+	return fmt.Sprintf("%s (%s)", t.Format("2006-01-02 15:04 (Monday)"), t.Format("-07:00"))
 }
 
 func osToLabel(goos string) string {

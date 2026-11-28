@@ -7,7 +7,6 @@ import (
 	"log"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -68,16 +67,9 @@ func runAgent(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	// Override workspace if specified
-	workspace := agentWorkspaceFlag
-	if workspace == "" {
-		workspace = cfg.Agents.Workspace
+	if agentWorkspaceFlag != "" {
+		cfg.Agents.Workspace = agentWorkspaceFlag
 	}
-	if workspace == "" {
-		homeDir, _ := os.UserHomeDir()
-		workspace = filepath.Join(homeDir, ".ori", "workspace")
-	}
-	cfg.Agents.Workspace = workspace
 
 	app, err := appcore.New(cfg)
 	if err != nil {
@@ -116,20 +108,30 @@ func runAgentSingle(ctx context.Context, app *appcore.App, sessionKey, chatID st
 		SessionKey: sessionKey,
 	})
 
-	select {
-	case msg, ok := <-outbound:
-		if !ok {
+	for {
+		select {
+		case msg, ok := <-outbound:
+			if !ok {
+				return
+			}
+			if msg.SessionKey != "" && msg.SessionKey != sessionKey || msg.ChatID != chatID {
+				continue
+			}
+			fmt.Println()
+			fmt.Println(assistantLabelStyle.Render("ori:"))
+			fmt.Println()
+			if msg.Reasoning != "" {
+				fmt.Println(renderReasoningMarkdown(msg.Reasoning))
+			}
+			fmt.Print(renderMarkdown(msg.Content))
+			if msg.Metadata[bus.OutboundMetadataToolMessage] != true {
+				return
+			}
+		case <-ctx.Done():
 			return
 		}
-		fmt.Println()
-		fmt.Println(assistantLabelStyle.Render("ori:"))
-		fmt.Println()
-		if msg.Reasoning != "" {
-			fmt.Println(renderReasoningMarkdown(msg.Reasoning))
-		}
-		fmt.Print(renderMarkdown(msg.Content))
-	case <-ctx.Done():
 	}
+
 }
 
 func runAgentInteractive(ctx context.Context, app *appcore.App, cfg *config.Config, sessionKey, chatID string) {

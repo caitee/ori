@@ -3,20 +3,17 @@ package channels
 import (
 	"context"
 	"fmt"
+
 	"ori/internal/bus"
+	"ori/internal/config"
 )
 
-type QQConfig struct {
-	AppID     string
-	AppSecret string
-}
-
 type QQChannel struct {
-	config QQConfig
+	config config.QQConfig
 	bus    bus.MessageBus
 }
 
-func NewQQChannel(config QQConfig, bus bus.MessageBus) *QQChannel {
+func NewQQChannel(config config.QQConfig, bus bus.MessageBus) *QQChannel {
 	return &QQChannel{config: config, bus: bus}
 }
 
@@ -27,6 +24,6 @@ func (c *QQChannel) Start(ctx context.Context) error {
 	return nil // Not implemented
 }
 func (c *QQChannel) Stop(ctx context.Context) error { return nil }
-func (c *QQChannel) Send(msg bus.OutboundMessage) error {
+func (c *QQChannel) Send(ctx context.Context, msg bus.OutboundMessage) error {
 	return fmt.Errorf("not implemented")
 }

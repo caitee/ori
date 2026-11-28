@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -58,6 +57,27 @@ func (m *interactiveModel) ensureTranscriptAssistant(ts time.Time) *assistantBlo
 }
 
 func (m *interactiveModel) reduceRuntimeEvent(ev runtime.Event) bool {
+	if data, ok := ev.MessageStart(); ok {
+		if msg, ok := runtime.Unwrap(data.Message); ok {
+			if user, ok := msg.(llm.UserMessage); ok {
+				text := contentsToString(user.Content)
+				display := text
+				if len(m.pendingPrompts) > 0 && m.pendingPrompts[0].input == text {
+					pending := m.pendingPrompts[0]
+					m.pendingPrompts = m.pendingPrompts[1:]
+					if pending.shown {
+						return false
+					}
+					display = pending.display
+				}
+				if prior := m.transcript.activeAssistant(); prior != nil && !isTerminalAssistantStatus(prior.status) {
+					prior.setFinalText(finalSourceRuntime, prior.streamedText(), ev.Timestamp)
+				}
+				m.beginTranscriptPrompt(display, ev.Timestamp)
+				return true
+			}
+		}
+	}
 	asst := m.ensureTranscriptAssistant(ev.Timestamp)
 	if m.syncTerminalReducerStatus(asst) {
 		return false
@@ -74,11 +94,30 @@ func (m *interactiveModel) reduceRuntimeEvent(ev runtime.Event) bool {
 			return false
 		}
 		switch data.StreamEvent.Kind {
+		case llm.StreamEventProviderTool:
+			progress := data.StreamEvent.ProviderTool
+			if progress == nil {
+				return false
+			}
+			switch progress.Status {
+			case "completed", "failed", "incomplete":
+				asst.finishTool(progress.ID, progress.Name, progress.Status, progress.Status != "completed", ev.Timestamp)
+			default:
+				asst.updateTool(progress.ID, progress.Name, progress.Status, ev.Timestamp)
+			}
+			m.syncToolReducerStatus(asst)
+			return true
 		case llm.StreamEventThinkingDelta:
 			asst.appendReasoningDelta(data.StreamEvent.Delta, ev.Timestamp)
 			m.status = "thinking"
 			return data.StreamEvent.Delta != ""
 		case llm.StreamEventTextDelta:
+			event := data.StreamEvent
+			if event.Partial != nil && event.ContentIndex >= 0 && event.ContentIndex < len(event.Partial.Content) {
+				if text, ok := event.Partial.Content[event.ContentIndex].(llm.TextContent); ok && text.Phase == "commentary" {
+					return false
+				}
+			}
 			asst.appendTextDelta(data.StreamEvent.Delta, ev.Timestamp)
 			m.status = "responding"
 			return data.StreamEvent.Delta != ""
@@ -251,7 +290,7 @@ func transcriptFromSessionMessages(messages []appcore.SessionMessageView, ts tim
 				currentAssistant.appendTextDelta(msg.Content, ts)
 			}
 			for _, call := range msg.ToolCalls {
-				currentAssistant.upsertToolStart(call.ID, call.Name, sessionToolCallArgs(call), ts)
+				currentAssistant.upsertToolStart(call.ID, call.Name, call.Arguments, ts)
 				if call.ID != "" {
 					toolCalls[call.ID] = currentAssistant
 				}
@@ -278,20 +317,6 @@ func transcriptFromSessionMessages(messages []appcore.SessionMessageView, ts tim
 	}
 	tr.activeAssistantID = ""
 	return tr
-}
-
-func sessionToolCallArgs(call appcore.SessionToolCallView) map[string]any {
-	if len(call.ArgumentsMap) > 0 {
-		return call.ArgumentsMap
-	}
-	if call.Arguments == "" {
-		return nil
-	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
-		return map[string]any{"arguments": call.Arguments}
-	}
-	return args
 }
 
 func markSessionAssistantDone(asst *assistantBlock, ts time.Time) {

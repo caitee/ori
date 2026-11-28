@@ -11,11 +11,12 @@ type CronSchedule struct {
 
 // CronPayload defines job payload
 type CronPayload struct {
-	Kind    string `json:"kind,omitempty"` // "agent_turn"
-	Message string `json:"message,omitempty"`
-	Deliver bool   `json:"deliver,omitempty"`
-	Channel string `json:"channel,omitempty"`
-	To      string `json:"to,omitempty"`
+	SessionKey string `json:"session_key,omitempty"`
+	Kind       string `json:"kind,omitempty"` // "agent_turn"
+	Message    string `json:"message,omitempty"`
+	Deliver    bool   `json:"deliver,omitempty"`
+	Channel    string `json:"channel,omitempty"`
+	To         string `json:"to,omitempty"`
 }
 
 // CronRunRecord represents a single job execution

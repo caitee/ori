@@ -83,13 +83,24 @@ func (r *registry) Execute(
 	if !ok {
 		return nil, fmt.Errorf("tool not found: %s", name)
 	}
-	prepared, err := t.PrepareArguments(args)
+	prepared, err := PrepareCallArguments(t, args)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	prepared = CastParams(prepared, t.Parameters())
-	if errs := ValidateParams(prepared, t.Parameters()); len(errs) > 0 {
-		return nil, fmt.Errorf("%s: validation failed: %s", name, strings.Join(errs, "; "))
-	}
 	return t.Execute(ctx, callID, prepared, update)
+}
+
+// PrepareCallArguments applies tool-specific normalization, then casts and
+// validates the resulting arguments before hooks or execution can observe them.
+func PrepareCallArguments(t AgentTool, raw map[string]any) (map[string]any, error) {
+	prepared, err := t.PrepareArguments(raw)
+	if err != nil {
+		return nil, err
+	}
+	schema := t.Parameters()
+	prepared = CastParams(prepared, schema)
+	if issues := ValidateParams(prepared, schema); len(issues) != 0 {
+		return nil, fmt.Errorf("validation failed: %s", strings.Join(issues, "; "))
+	}
+	return prepared, nil
 }

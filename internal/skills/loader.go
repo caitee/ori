@@ -4,6 +4,7 @@ import (
 	"embed"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -18,7 +19,6 @@ var builtinFS embed.FS
 type SkillLoader struct {
 	workspaceDir     string
 	builtinSkillsDir string
-	loadedSkills     map[string]*Skill
 	mu               sync.RWMutex
 	disabled         map[string]bool
 }
@@ -33,7 +33,6 @@ func NewSkillLoader(workspaceDir string, builtinSkillsDir string) *SkillLoader {
 	return &SkillLoader{
 		workspaceDir:     workspaceDir,
 		builtinSkillsDir: builtinSkillsDir,
-		loadedSkills:     make(map[string]*Skill),
 		disabled:         map[string]bool{},
 	}
 }
@@ -65,7 +64,6 @@ func (l *SkillLoader) ListAllSkills(filterUnavailable bool) []*Skill {
 			}
 			l.applyEnabled(s)
 			seen[s.Name] = true
-			l.loadedSkills[s.Name] = s
 			result = append(result, s)
 		}
 	}
@@ -205,7 +203,7 @@ func (l *SkillLoader) listBuiltinEmbeddedSkills() []*Skill {
 		if !entry.IsDir() {
 			continue
 		}
-		skillPath := filepath.Join("builtin", entry.Name(), "SKILL.md")
+		skillPath := path.Join("builtin", entry.Name(), "SKILL.md")
 		data, err := builtinFS.ReadFile(skillPath)
 		if err != nil {
 			continue
@@ -272,7 +270,7 @@ func (l *SkillLoader) BuildSkillsSummary() string {
 	}
 
 	lines = append(lines, "</skills>")
-	return "## Available Skills\n\nThe following Agent Skills are available. Load the full SKILL.md before following a skill's instructions.\n\n" + joinStrings(lines, "\n")
+	return "## Available Skills\n\nThe following Agent Skills are available. Use read_skill with the listed name to read the full instructions before following a skill.\n\n" + joinStrings(lines, "\n")
 }
 
 // GetAlwaysSkills returns skills marked as always=true that are available

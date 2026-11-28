@@ -22,17 +22,18 @@ type Agent struct {
 	steering *PendingMessageQueue
 	followUp *PendingMessageQueue
 
-	streamFn         llm.StreamFn
-	convertToLLM     ConvertToLLM
-	transformContext TransformContext
-	getAPIKey        GetAPIKey
-	shouldStopAfter  ShouldStopAfter
-	beforeToolCall   BeforeToolCall
-	afterToolCall    AfterToolCall
-	toolExecution    tool.ExecutionMode
-	sessionID        string
-	temperature      float64
-	maxTokens        int
+	streamFn          llm.StreamFn
+	convertToLLM      ConvertToLLM
+	transformContext  TransformContext
+	getAPIKey         GetAPIKey
+	shouldStopAfter   ShouldStopAfter
+	beforeToolCall    BeforeToolCall
+	afterToolCall     AfterToolCall
+	toolExecution     tool.ExecutionMode
+	sessionID         string
+	temperature       float64
+	maxTokens         int
+	maxToolIterations int
 
 	activeCancel context.CancelFunc
 	activeDone   chan struct{}
@@ -58,21 +59,22 @@ func New(opts Options) (*Agent, error) {
 	}
 
 	a := &Agent{
-		state:            newState(opts),
-		listeners:        map[int]func(Event){},
-		steering:         newQueue(steeringMode),
-		followUp:         newQueue(followUpMode),
-		streamFn:         opts.StreamFn,
-		convertToLLM:     convert,
-		transformContext: opts.TransformContext,
-		getAPIKey:        opts.GetAPIKey,
-		shouldStopAfter:  opts.ShouldStopAfter,
-		beforeToolCall:   opts.BeforeToolCall,
-		afterToolCall:    opts.AfterToolCall,
-		toolExecution:    opts.ToolExecution,
-		sessionID:        opts.SessionID,
-		temperature:      opts.Temperature,
-		maxTokens:        opts.MaxTokens,
+		state:             newState(opts),
+		listeners:         map[int]func(Event){},
+		steering:          newQueue(steeringMode),
+		followUp:          newQueue(followUpMode),
+		streamFn:          opts.StreamFn,
+		convertToLLM:      convert,
+		transformContext:  opts.TransformContext,
+		getAPIKey:         opts.GetAPIKey,
+		shouldStopAfter:   opts.ShouldStopAfter,
+		beforeToolCall:    opts.BeforeToolCall,
+		afterToolCall:     opts.AfterToolCall,
+		toolExecution:     opts.ToolExecution,
+		sessionID:         opts.SessionID,
+		temperature:       opts.Temperature,
+		maxTokens:         opts.MaxTokens,
+		maxToolIterations: opts.MaxToolIterations,
 	}
 	return a, nil
 }
@@ -145,6 +147,9 @@ func (a *Agent) reduce(e Event) {
 // Steer injects a message that runs after the current turn finishes.
 func (a *Agent) Steer(m AgentMessage) { a.steering.Enqueue(m) }
 
+// DrainSteering returns the next batch of steering inputs left unconsumed when a run finished.
+func (a *Agent) DrainSteering() []AgentMessage { return a.steering.Drain() }
+
 // FollowUp injects a message that runs only after the agent would otherwise stop.
 func (a *Agent) FollowUp(m AgentMessage) { a.followUp.Enqueue(m) }
 
@@ -192,17 +197,13 @@ func (a *Agent) Prompt(ctx context.Context, input any) error {
 	if err != nil {
 		return err
 	}
-	return a.run(ctx, func(ctx context.Context, cfg loopConfig) ([]AgentMessage, error) {
-		return runAgentLoop(ctx, msgs, a.state.Messages(), cfg)
-	})
+	return a.run(ctx, msgs)
 }
 
 // Continue resumes the loop from the current transcript. The last message
 // must be a user or tool-result message.
 func (a *Agent) Continue(ctx context.Context) error {
-	return a.run(ctx, func(ctx context.Context, cfg loopConfig) ([]AgentMessage, error) {
-		return runAgentLoopContinue(ctx, a.state.Messages(), cfg)
-	})
+	return a.run(ctx, nil)
 }
 
 // Reset clears transcript, runtime state, and queued messages.
@@ -214,10 +215,7 @@ func (a *Agent) Reset() {
 }
 
 // run wraps a loop entry point with activeRun lifecycle bookkeeping.
-func (a *Agent) run(
-	parent context.Context,
-	exec func(ctx context.Context, cfg loopConfig) ([]AgentMessage, error),
-) error {
+func (a *Agent) run(parent context.Context, prompts []AgentMessage) error {
 	a.mu.Lock()
 	if a.activeCancel != nil {
 		a.mu.Unlock()
@@ -238,60 +236,39 @@ func (a *Agent) run(
 		toolIndex[t.Name()] = t
 	}
 	cfg := loopConfig{
-		model:            a.state.Model(),
-		thinkingLevel:    a.state.ThinkingLevel(),
-		temperature:      a.temperature,
-		maxTokens:        a.maxTokens,
-		sessionID:        a.sessionID,
-		tools:            tools,
-		toolIndex:        toolIndex,
-		toolExecution:    a.toolExecution,
-		streamFn:         a.streamFn,
-		convertToLLM:     a.convertToLLM,
-		transformContext: a.transformContext,
-		getAPIKey:        a.getAPIKey,
-		shouldStopAfter:  a.shouldStopAfter,
-		beforeToolCall:   a.beforeToolCall,
-		afterToolCall:    a.afterToolCall,
-		sink:             a.emit,
+		model:               a.state.Model(),
+		thinkingLevel:       a.state.ThinkingLevel(),
+		temperature:         a.temperature,
+		maxTokens:           a.maxTokens,
+		maxToolIterations:   a.maxToolIterations,
+		systemPrompt:        a.state.SystemPrompt,
+		sessionID:           a.sessionID,
+		tools:               tools,
+		toolIndex:           toolIndex,
+		toolExecution:       a.toolExecution,
+		streamFn:            a.streamFn,
+		convertToLLM:        a.convertToLLM,
+		transformContext:    a.transformContext,
+		getAPIKey:           a.getAPIKey,
+		shouldStopAfter:     a.shouldStopAfter,
+		beforeToolCall:      a.beforeToolCall,
+		afterToolCall:       a.afterToolCall,
+		sink:                a.emit,
+		getSteeringMessages: a.steering.Drain,
+		getFollowUpMessages: a.followUp.Drain,
 	}
 
-	// Steering / follow-up pollers close over queues. The steering queue is
-	// polled between turns; follow-up is polled after the stop-reason allows.
-	cfg.getSteeringMessages = func() []AgentMessage { return a.steering.Drain() }
-	cfg.getFollowUpMessages = func() []AgentMessage { return a.followUp.Drain() }
-
-	err := func() error {
-		_, runErr := exec(ctx, cfg)
-		if runErr != nil {
-			// Synthesize a terminal assistant message on hard failure.
-			stop := llm.StopReasonError
-			if ctx.Err() != nil {
-				stop = llm.StopReasonAborted
-			}
-			msg := llm.AssistantMessage{
-				Content:      nil,
-				API:          cfg.model.API,
-				Provider:     cfg.model.Provider,
-				Model:        cfg.model.ID,
-				StopReason:   stop,
-				ErrorMessage: runErr.Error(),
-				Timestamp:    time.Now(),
-			}
-			wrapped := WrapLLM(msg)
-			a.state.appendMessage(wrapped)
-			a.state.setError(runErr.Error())
-		}
-		return runErr
-	}()
+	err := runAgentLoop(ctx, a.state.Messages(), prompts, cfg)
+	if err != nil {
+		a.state.setError(err.Error())
+	}
 
 	a.mu.Lock()
+	a.state.setStreaming(false)
 	a.activeCancel = nil
 	a.activeDone = nil
-	a.mu.Unlock()
-	a.state.setStreaming(false)
 	close(done)
-
+	a.mu.Unlock()
 	return err
 }
 

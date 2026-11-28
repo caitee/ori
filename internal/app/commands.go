@@ -84,7 +84,11 @@ func handleHelp(ctx context.Context, d *Dispatcher, args string, inbound bus.Inb
 }
 
 func handleStop(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
-	if d.AbortSession(inbound.SessionKey) {
+	stopped := d.AbortSession(inbound.SessionKey)
+	if d.subagents != nil && d.subagents.CancelBySession(inbound.SessionKey) > 0 {
+		stopped = true
+	}
+	if stopped {
 		return &CommandResult{Text: "Stopped active task.", Status: "stopped"}, nil
 	}
 	return &CommandResult{Text: "No active task to stop.", Status: "idle"}, nil
@@ -106,7 +110,10 @@ func handleRestart(ctx context.Context, d *Dispatcher, args string, inbound bus.
 }
 
 func handleStatus(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
-	sess := d.Session(inbound.SessionKey)
+	sess, err := d.Session(inbound.SessionKey)
+	if err != nil {
+		return nil, err
+	}
 	lines := []string{
 		fmt.Sprintf("ori v%s", version),
 		fmt.Sprintf("Model: %s", d.Model().ID),
@@ -119,25 +126,20 @@ func handleStatus(ctx context.Context, d *Dispatcher, args string, inbound bus.I
 }
 
 func handleNew(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
-	d.AbortSession(inbound.SessionKey)
-	d.ResetSession(inbound.SessionKey)
 	return &CommandResult{Text: "New session started.", Status: "ready", ResetSession: true, ClearViewport: true}, nil
 }
 
 func handleSkills(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
-	if d.management != nil {
-		return &CommandResult{Text: d.management.FormatSkillStatus(), UIRequest: UIRequestSkills}, nil
-	}
 	if d.skillLoader == nil {
 		return &CommandResult{Text: "No skills found.", UIRequest: UIRequestSkills}, nil
 	}
-	return &CommandResult{Text: skills.FormatSkillList(d.skillLoader.ListSkills(false)), UIRequest: UIRequestSkills}, nil
+	return &CommandResult{Text: skills.FormatSkillList(d.skillLoader.ListAllSkills(false)), UIRequest: UIRequestSkills}, nil
 }
 
 func handleMCP(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
 	text := "No MCP servers configured."
 	if d.management != nil {
-		text = d.management.FormatMCPStatus()
+		text = formatMCPStatus(d.management.MCPServers())
 	}
 	return &CommandResult{Text: text, UIRequest: UIRequestMCP}, nil
 }
@@ -145,7 +147,7 @@ func handleMCP(ctx context.Context, d *Dispatcher, args string, inbound bus.Inbo
 func handleConfig(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
 	text := "No configurable fields available."
 	if d.management != nil {
-		text = d.management.FormatConfigStatus()
+		text = formatConfigStatus(d.management.ConfigFields())
 	}
 	return &CommandResult{Text: text, UIRequest: UIRequestConfig}, nil
 }
@@ -153,7 +155,7 @@ func handleConfig(ctx context.Context, d *Dispatcher, args string, inbound bus.I
 func handleSessions(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
 	text := "No sessions found."
 	if d.management != nil {
-		text = d.management.FormatSessionStatus(inbound.SessionKey)
+		text = formatSessionStatus(d.management.Sessions(inbound.SessionKey))
 	} else if d.sessionStore != nil {
 		text = formatSessionStatus(sessionViews(d.sessionStore.List(), inbound.SessionKey))
 	}
@@ -202,4 +204,73 @@ func skillCommands(loader *skills.SkillLoader) []Command {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+func formatMCPStatus(servers []MCPServerView) string {
+	if len(servers) == 0 {
+		return "No MCP servers configured."
+	}
+	lines := []string{"MCP servers:"}
+	for _, item := range servers {
+		enabled := "disabled"
+		if item.Enabled {
+			enabled = "enabled"
+		}
+		state := "disconnected"
+		if item.Connected {
+			state = "connected"
+		}
+		line := fmt.Sprintf("%s: %s, %s, lifecycle=%s, tools=%d, resources=%d, prompts=%d",
+			item.Name, enabled, state, item.Lifecycle, item.Tools, item.Resources, item.Prompts)
+		if item.LastError != "" {
+			line += ", last_error=" + item.LastError
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatConfigStatus(fields []ConfigFieldView) string {
+	if len(fields) == 0 {
+		return "No configurable fields available."
+	}
+	lines := []string{"Config:"}
+	for _, field := range fields {
+		value := field.Value
+		if value == "" {
+			value = "(empty)"
+		}
+		if field.RestartRequired {
+			value += " (restart required after change)"
+		}
+		lines = append(lines, fmt.Sprintf("%s: %s", field.Key, value))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatSessionStatus(items []SessionView) string {
+	if len(items) == 0 {
+		return "No sessions found."
+	}
+	lines := []string{"Sessions:"}
+	for _, item := range items {
+		current := ""
+		if item.Current {
+			current = " (current)"
+		}
+		line := fmt.Sprintf("%s%s: messages=%d, updated=%s",
+			item.Key, current, item.MessageCount, formatSessionTime(item.UpdatedAt))
+		if item.LastMessagePreview != "" {
+			line += ", last_user=" + item.LastMessagePreview
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatSessionTime(t time.Time) string {
+	if t.IsZero() {
+		return "unknown"
+	}
+	return t.Local().Format("2006-01-02 15:04:05")
 }

@@ -4,8 +4,12 @@ import (
 	"testing"
 	"time"
 
+	"ori/internal/app"
+	"ori/internal/bus"
 	"ori/internal/llm"
 	"ori/internal/runtime"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 func TestReducerBuildsAssistantSegmentsFromRuntimeEvents(t *testing.T) {
@@ -85,6 +89,10 @@ func TestReducerBuildsAssistantSegmentsFromRuntimeEvents(t *testing.T) {
 func TestReducerFinalizesFromAgentEndAndIgnoresLaterFallback(t *testing.T) {
 	m := &interactiveModel{}
 	m.beginTranscriptPrompt("hello", time.Unix(1, 0))
+	commentary := llm.TextContent{Phase: "commentary", Text: "answer final, preparing"}
+	m.reduceRuntimeEvent(runtime.Event{Kind: runtime.EventMessageUpdate, Data: runtime.MessageUpdateData{
+		StreamEvent: llm.StreamEvent{Kind: llm.StreamEventTextDelta, Delta: commentary.Text, Partial: &llm.AssistantMessage{Content: []llm.Content{commentary}}},
+	}})
 	m.reduceRuntimeEvent(runtime.Event{
 		Kind:      runtime.EventMessageUpdate,
 		Timestamp: time.Unix(2, 0),
@@ -344,4 +352,32 @@ func finalReasoning(asst *assistantBlock) string {
 		}
 	}
 	return ""
+}
+
+func TestSteeringStartsTranscriptBlockAtConsumption(t *testing.T) {
+	b := bus.New(8)
+	defer b.Close()
+	d := app.NewDispatcher(app.DispatcherOptions{Bus: b})
+	m := newInteractiveModel(d, b, "cli:test", "test", "")
+	defer m.shutdown()
+	m.beginTranscriptPrompt("first", time.Now())
+	previous := m.transcript.activeAssistant()
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("second")})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	select {
+	case in := <-b.ConsumeInbound():
+		if in.Content != "second" {
+			t.Fatal(in)
+		}
+	default:
+		t.Fatal("input was blocked while waiting")
+	}
+	if previous != m.transcript.activeAssistant() {
+		t.Fatal("steering redirected the unfinished reply")
+	}
+	msg := runtime.WrapLLM(llm.UserMessage{Content: []llm.Content{llm.TextContent{Text: "second"}}})
+	m.reduceRuntimeEvent(runtime.Event{Kind: runtime.EventMessageStart, Timestamp: time.Now(), Data: runtime.MessageStartData{Message: msg}})
+	if previous == m.transcript.activeAssistant() || len(m.transcript.blocks) != 4 || m.transcript.blocks[2].user.content != "second" {
+		t.Fatal("missing steering input or reply block")
+	}
 }

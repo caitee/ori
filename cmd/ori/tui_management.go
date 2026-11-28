@@ -166,8 +166,9 @@ func (m *interactiveModel) toggleSelectedMCPServer() {
 		m.panel.message = "MCP manager is not available"
 		return
 	}
-	msg, err := mgmt.ToggleMCPServer(context.Background(), rows[m.panel.selected].Name)
-	m.setPanelMessage(msg, err)
+	name := rows[m.panel.selected].Name
+	enabled, err := mgmt.ToggleMCPServer(context.Background(), name)
+	m.setToggleMessage(name, enabled, err)
 }
 
 func (m *interactiveModel) refreshSelectedMCPServer() {
@@ -180,8 +181,8 @@ func (m *interactiveModel) refreshSelectedMCPServer() {
 		m.panel.message = "MCP manager is not available"
 		return
 	}
-	msg, err := mgmt.RefreshMCPServer(context.Background(), rows[m.panel.selected].Name)
-	m.setPanelMessage(msg, err)
+	name := rows[m.panel.selected].Name
+	m.setPanelMessage("refreshed "+name, mgmt.RefreshMCPServer(context.Background(), name))
 }
 
 func (m *interactiveModel) toggleSelectedSkill() {
@@ -194,8 +195,9 @@ func (m *interactiveModel) toggleSelectedSkill() {
 		m.panel.message = "skill manager is not available"
 		return
 	}
-	msg, err := mgmt.ToggleSkill(rows[m.panel.selected].Name)
-	m.setPanelMessage(msg, err)
+	name := rows[m.panel.selected].Name
+	enabled, err := mgmt.ToggleSkill(name)
+	m.setToggleMessage(name, enabled, err)
 }
 
 func (m *interactiveModel) activateSelectedConfigField() {
@@ -233,6 +235,14 @@ func (m *interactiveModel) saveConfigPanel() {
 	} else {
 		m.panel.message = "saved"
 	}
+}
+
+func (m *interactiveModel) setToggleMessage(name string, enabled bool, err error) {
+	state := "disabled"
+	if enabled {
+		state = "enabled"
+	}
+	m.setPanelMessage(state+" "+name, err)
 }
 
 func (m *interactiveModel) setPanelMessage(msg string, err error) {
@@ -394,7 +404,7 @@ func (m *interactiveModel) managementPanelRows() []string {
 				slashCommandSelectedStyle.Render(item.Key),
 				current,
 				toolArgsStyle.Render(fmt.Sprintf("messages=%d", item.MessageCount)),
-				toolArgsStyle.Render("updated="+item.UpdatedAt),
+				toolArgsStyle.Render("updated="+item.UpdatedAt.Local().Format("2006-01-02 15:04:05")),
 				toolArgsStyle.Render(preview)))
 		}
 		return rows
@@ -465,6 +475,7 @@ func (m *interactiveModel) resumeSelectedSession() tea.Cmd {
 		m.nextTranscriptID = len(m.transcript.blocks)
 	}
 	m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, "resumed "+item.Key, now)
+	m.pendingPrompts = nil
 	m.sessionKey = item.Key
 	m.chatID = chatIDForSessionKey(item.Key)
 	m.subscribeRuntimeEvents(item.Key)

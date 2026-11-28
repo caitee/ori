@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"ori/internal/config"
+	"ori/internal/llm"
 	"ori/internal/skills"
 )
 
@@ -58,5 +60,47 @@ func writeAppSkillFile(t *testing.T, path string, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatalf("write skill file: %v", err)
+	}
+}
+
+func TestReadSkillFromModelCatalog(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	a, err := New(&config.Config{Agents: config.AgentDefaults{Workspace: dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Stop()
+	read := func(name string) (string, error) {
+		result, err := a.ToolRegistry.Execute(t.Context(), "read_skill", "1", map[string]any{"name": name}, nil)
+		if err != nil {
+			return "", err
+		}
+		return result.Content[0].(llm.TextContent).Text, nil
+	}
+	prompt := buildSystemPrompt(dir, a.SkillLoader)
+	if !strings.Contains(prompt, "read_skill") || !strings.Contains(prompt, "<name>cron</name>") {
+		t.Fatal("prompt missing model-facing skill instructions")
+	}
+	body, err := read("cron")
+	if err != nil || !strings.Contains(body, "# Cron") {
+		t.Fatalf("embedded skill: %q, %v", body, err)
+	}
+	path := filepath.Join(dir, "skills", "cron", "SKILL.md")
+	writeAppSkillFile(t, path, "---\nname: cron\ndescription: Local override\n---\nWorkspace instructions")
+	body, err = read("cron")
+	if err != nil || !strings.Contains(body, "Workspace instructions") || !strings.Contains(body, path) {
+		t.Fatalf("workspace override: %q, %v", body, err)
+	}
+	a.SkillLoader.SetDisabled([]string{"cron"})
+	if _, err := read("cron"); err == nil {
+		t.Error("model could load a disabled skill")
+	}
+	writeAppSkillFile(t, filepath.Join(dir, "skills", "manual", "SKILL.md"), "---\nname: manual\ndescription: Manual skill\ndisable-model-invocation: true\n---\nManual instructions")
+	if _, err := read("manual"); err == nil {
+		t.Error("model could load a manual-only skill")
+	}
+	if manual, ok := skills.ExpandSkillCommand(a.SkillLoader, "/skill:manual"); !ok || !strings.Contains(manual, "Manual instructions") {
+		t.Error("explicit invocation lost the skill body")
 	}
 }

@@ -102,7 +102,11 @@ func parseViewCommandMode(input string) (transcriptViewMode, bool) {
 
 func (m *interactiveModel) submitPrompt(displayContent, dispatchContent string) tea.Cmd {
 	m.mu.Lock()
-	m.beginPromptForTranscript(displayContent)
+	waiting := m.waiting
+	m.pendingPrompts = append(m.pendingPrompts, submittedPrompt{input: dispatchContent, display: displayContent, shown: !waiting})
+	if !waiting {
+		m.beginPromptForTranscript(displayContent)
+	}
 	m.mu.Unlock()
 
 	m.dispatcher.Bus().PublishInbound(bus.InboundMessage{
@@ -113,6 +117,9 @@ func (m *interactiveModel) submitPrompt(displayContent, dispatchContent string) 
 		SessionKey: m.sessionKey,
 	})
 
+	if waiting {
+		return nil
+	}
 	return m.tickSpinner()
 }
 
@@ -124,6 +131,7 @@ func (m *interactiveModel) beginPromptForTranscript(displayContent string) {
 }
 
 func (m *interactiveModel) applyClearCommandResult() {
+	m.pendingPrompts = nil
 	m.active = false
 	m.waiting = false
 	m.responseReceived = false

@@ -907,7 +907,7 @@ func TestTranscriptFromSessionMessagesBuildsBlocks(t *testing.T) {
 	messages := []appcore.SessionMessageView{
 		{Role: "user", Content: "hello"},
 		{Role: "assistant", Reasoning: "session private note", ToolCalls: []appcore.SessionToolCallView{
-			{ID: "tool-1", Name: "shell", ArgumentsMap: map[string]any{"cmd": "date"}},
+			{ID: "tool-1", Name: "shell", Arguments: map[string]any{"cmd": "date"}},
 		}},
 		{Role: "tool", ToolCallID: "tool-1", Name: "shell", Content: "tool result"},
 		{Role: "assistant", Content: "answer"},
@@ -942,7 +942,7 @@ func TestTranscriptFromSessionMessagesBuildsBlocks(t *testing.T) {
 func TestTranscriptFromSessionMessagesMatchesDelayedToolResultByID(t *testing.T) {
 	messages := []appcore.SessionMessageView{
 		{Role: "assistant", ToolCalls: []appcore.SessionToolCallView{
-			{ID: "tool-1", Name: "shell", ArgumentsMap: map[string]any{"cmd": "date"}},
+			{ID: "tool-1", Name: "shell", Arguments: map[string]any{"cmd": "date"}},
 		}},
 		{Role: "assistant", Content: "answer before tool result"},
 		{Role: "tool", ToolCallID: "tool-1", Name: "shell", Content: "delayed result"},
@@ -985,7 +985,7 @@ func TestTranscriptFromSessionMessagesPreservesToolResultBeforeFinalText(t *test
 	messages := []appcore.SessionMessageView{
 		{Role: "user", Content: "summarize docs"},
 		{Role: "assistant", Reasoning: "need docs", ToolCalls: []appcore.SessionToolCallView{
-			{ID: "tool-1", Name: "read_file", ArgumentsMap: map[string]any{"path": "docs/TUI-GUIDE.md"}},
+			{ID: "tool-1", Name: "read_file", Arguments: map[string]any{"path": "docs/TUI-GUIDE.md"}},
 		}},
 		{Role: "tool", ToolCallID: "tool-1", Name: "read_file", Content: "doc contents"},
 		{Role: "assistant", Content: "final summary"},
@@ -1013,7 +1013,7 @@ func TestTranscriptFromSessionMessagesDoesNotMoveFinalTextBeforePriorTools(t *te
 			Reasoning: "list docs first",
 			Content:   "先看目录。",
 			ToolCalls: []appcore.SessionToolCallView{
-				{ID: "tool-1", Name: "list_dir", ArgumentsMap: map[string]any{"path": "docs"}},
+				{ID: "tool-1", Name: "list_dir", Arguments: map[string]any{"path": "docs"}},
 			},
 		},
 		{Role: "tool", ToolCallID: "tool-1", Name: "list_dir", Content: "ARCHITECTURE.md\nTUI-GUIDE.md"},
@@ -1022,7 +1022,7 @@ func TestTranscriptFromSessionMessagesDoesNotMoveFinalTextBeforePriorTools(t *te
 			Reasoning: "read docs next",
 			Content:   "再读取关键文档。",
 			ToolCalls: []appcore.SessionToolCallView{
-				{ID: "tool-2", Name: "read_file", ArgumentsMap: map[string]any{"path": "docs/TUI-GUIDE.md"}},
+				{ID: "tool-2", Name: "read_file", Arguments: map[string]any{"path": "docs/TUI-GUIDE.md"}},
 			},
 		},
 		{Role: "tool", ToolCallID: "tool-2", Name: "read_file", Content: "guide body"},
@@ -1174,7 +1174,7 @@ func newSessionPanelTestModel(t *testing.T) *interactiveModel {
 			UpdatedAt: time.Date(2026, 5, 15, 8, 1, 0, 0, time.UTC),
 			Metadata:  map[string]any{},
 			Messages: []session.Message{
-				{Role: "user", Content: "current prompt"},
+				{Role: "user", Content: session.Text("current prompt")},
 			},
 		},
 		{
@@ -1183,8 +1183,8 @@ func newSessionPanelTestModel(t *testing.T) *interactiveModel {
 			UpdatedAt: time.Date(2026, 5, 15, 9, 2, 0, 0, time.UTC),
 			Metadata:  map[string]any{},
 			Messages: []session.Message{
-				{Role: "user", Content: "target prompt"},
-				{Role: "assistant", Content: "target answer"},
+				{Role: "user", Content: session.Text("target prompt")},
+				{Role: "assistant", Content: session.Text("target answer")},
 			},
 		},
 	} {

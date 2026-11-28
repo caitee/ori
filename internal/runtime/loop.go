@@ -1,34 +1,35 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
-	"fmt"
-	"sync"
+	"errors"
+	"slices"
 	"time"
 
 	"ori/internal/llm"
 	"ori/internal/tool"
 )
 
-// loopConfig is the internal, fully-populated configuration used by the
-// low-level runAgentLoop / runAgentLoopContinue functions. It is assembled by
-// the Agent wrapper before each run.
+// loopConfig holds the model, tools, hooks and queues for one run.
 type loopConfig struct {
-	model            llm.Model
-	thinkingLevel    string
-	temperature      float64
-	maxTokens        int
-	sessionID        string
-	tools            []tool.AgentTool
-	toolIndex        map[string]tool.AgentTool
-	toolExecution    tool.ExecutionMode
-	streamFn         llm.StreamFn
-	convertToLLM     ConvertToLLM
-	transformContext TransformContext
-	getAPIKey        GetAPIKey
-	shouldStopAfter  ShouldStopAfter
-	beforeToolCall   BeforeToolCall
-	afterToolCall    AfterToolCall
+	model             llm.Model
+	thinkingLevel     string
+	temperature       float64
+	maxTokens         int
+	maxToolIterations int
+	systemPrompt      func() string
+	sessionID         string
+	tools             []tool.AgentTool
+	toolIndex         map[string]tool.AgentTool
+	toolExecution     tool.ExecutionMode
+	streamFn          llm.StreamFn
+	convertToLLM      ConvertToLLM
+	transformContext  TransformContext
+	getAPIKey         GetAPIKey
+	shouldStopAfter   ShouldStopAfter
+	beforeToolCall    BeforeToolCall
+	afterToolCall     AfterToolCall
 
 	getSteeringMessages func() []AgentMessage
 	getFollowUpMessages func() []AgentMessage
@@ -36,193 +37,132 @@ type loopConfig struct {
 	sink EventSink
 }
 
-// runAgentLoop drives a fresh prompt: appends `prompts` to the transcript,
-// then iterates turn / tool_batch / steering until the model stops and no
-// follow-ups remain. Returns the newly appended messages.
-func runAgentLoop(
-	ctx context.Context,
-	prompts []AgentMessage,
-	initialMessages []AgentMessage,
-	cfg loopConfig,
-) ([]AgentMessage, error) {
+// runAgentLoop owns the transcript snapshot for this run. Both Prompt and
+// Continue use the suffix after initialLen for hook and completion events.
+func runAgentLoop(ctx context.Context, transcript, prompts []AgentMessage, cfg loopConfig) error {
+	initialLen := len(transcript)
 	cfg.emit(Event{Kind: EventAgentStart, Timestamp: time.Now()})
+	defer func() { cfg.emitAgentEnd(transcript[initialLen:]) }()
 
-	transcript := append([]AgentMessage{}, initialMessages...)
-	newMessages := make([]AgentMessage, 0, len(prompts)+4)
-
-	for _, p := range prompts {
-		transcript = append(transcript, p)
-		newMessages = append(newMessages, p)
-		cfg.emit(Event{Kind: EventMessageStart, Timestamp: time.Now(), Data: MessageStartData{Message: p}})
-		cfg.emit(Event{Kind: EventMessageEnd, Timestamp: time.Now(), Data: MessageEndData{Message: p}})
+	record := func(message AgentMessage) {
+		transcript = append(transcript, message)
+		cfg.emit(Event{Kind: EventMessageStart, Timestamp: time.Now(), Data: MessageStartData{Message: message}})
+		cfg.emit(Event{Kind: EventMessageEnd, Timestamp: time.Now(), Data: MessageEndData{Message: message}})
+	}
+	for _, prompt := range prompts {
+		record(prompt)
 	}
 
-	return runTurnLoop(ctx, transcript, newMessages, cfg)
-}
-
-// runAgentLoopContinue resumes from an existing transcript. The final message
-// is expected to be a user or tool-result message.
-func runAgentLoopContinue(
-	ctx context.Context,
-	initialMessages []AgentMessage,
-	cfg loopConfig,
-) ([]AgentMessage, error) {
-	cfg.emit(Event{Kind: EventAgentStart, Timestamp: time.Now()})
-	return runTurnLoop(ctx, append([]AgentMessage{}, initialMessages...), nil, cfg)
-}
-
-// runTurnLoop is the shared core driving turns, tool batches, steering, and
-// follow-ups. It is the Go translation of pi-mono's agent-loop.ts:155-246.
-func runTurnLoop(
-	ctx context.Context,
-	transcript []AgentMessage,
-	newMessages []AgentMessage,
-	cfg loopConfig,
-) ([]AgentMessage, error) {
+	var runErr error
+	toolRounds := 0
 	for {
-		// Inner loop: turns + steering drain between turns.
-		for {
-			if err := ctx.Err(); err != nil {
-				cfg.emitAgentEnd(newMessages)
-				return newMessages, err
+		if runErr = ctx.Err(); runErr != nil {
+			break
+		}
+		cfg.emit(Event{Kind: EventTurnStart, Timestamp: time.Now()})
+		assistant, err := requestAssistant(ctx, transcript, cfg)
+		if err != nil {
+			assistant = cfg.failedAssistant(assistant, err)
+		}
+		record(WrapLLM(assistant))
+
+		var results []llm.ToolResultMessage
+		toolTurn := assistant.StopReason == llm.StopReasonToolUse
+		if toolTurn && ctx.Err() == nil {
+			toolRounds++
+			results = executeToolBatch(ctx, assistant, cfg)
+			for _, result := range results {
+				record(WrapLLM(result))
 			}
-
-			cfg.emit(Event{Kind: EventTurnStart, Timestamp: time.Now()})
-
-			assistant, toolResults, appended, err := runSingleTurn(ctx, transcript, cfg)
-			if err != nil {
-				// runSingleTurn may have returned a synthetic aborted
-				// assistant in `appended` even though err is non-nil. Fold
-				// it into the run's newMessages so the persister / caller
-				// can still see what was streamed up to the cancel point.
-				if len(appended) > 0 {
-					transcript = append(transcript, appended...)
-					newMessages = append(newMessages, appended...)
-					cfg.emit(Event{
-						Kind:      EventTurnEnd,
-						Timestamp: time.Now(),
-						Data: TurnEndData{
-							Assistant:   assistant,
-							ToolResults: toolResults,
-						},
-					})
-				}
-				// The provider / tool subsystem couldn't even encode the failure
-				// as a stream; bubble up so the Agent wrapper can synthesize a
-				// terminal assistant message.
-				cfg.emitAgentEnd(newMessages)
-				return newMessages, err
-			}
-
-			transcript = append(transcript, appended...)
-			newMessages = append(newMessages, appended...)
-
-			cfg.emit(Event{
-				Kind:      EventTurnEnd,
-				Timestamp: time.Now(),
-				Data: TurnEndData{
-					Assistant:   assistant,
-					ToolResults: toolResults,
-				},
+		}
+		cfg.emit(Event{Kind: EventTurnEnd, Timestamp: time.Now(), Data: TurnEndData{Assistant: assistant, ToolResults: results}})
+		if err != nil {
+			return err // The failed assistant, including any partial output, is already recorded.
+		}
+		if runErr = ctx.Err(); runErr != nil {
+			break
+		}
+		// A truncated response can contain partial tool arguments. Leave queued
+		// input for the next run and surface the provider's terminal status.
+		if assistant.StopReason == llm.StopReasonIncomplete || assistant.StopReason == llm.StopReasonLength {
+			return nil
+		}
+		continueTools := toolTurn && !earlyTerminate(results)
+		if toolTurn && cfg.shouldStopAfter != nil {
+			stop, err := cfg.shouldStopAfter(ctx, ShouldStopContext{
+				Assistant: assistant, ToolResults: results, Transcript: transcript, NewMessages: transcript[initialLen:],
 			})
-
-			// Terminal reasons: the model is done or errored out. No more LLM calls.
-			if assistant.StopReason != llm.StopReasonToolUse {
-				goto afterInner
+			if err != nil {
+				runErr = mapRuntimeError(err, "shouldStopAfter")
+				break
 			}
-
-			// Otherwise the model wanted tools and we've already executed them;
-			// decide whether to keep going.
-			if cfg.shouldStopAfter != nil {
-				stop, err := cfg.shouldStopAfter(ctx, ShouldStopContext{
-					Assistant:   assistant,
-					ToolResults: toolResults,
-					Transcript:  transcript,
-					NewMessages: newMessages,
-				})
-				if err != nil {
-					cfg.emitAgentEnd(newMessages)
-					return newMessages, mapRuntimeError(err, "shouldStopAfter")
-				}
-				if stop {
-					goto afterInner
-				}
-			}
-
-			// Drain steering messages (mid-run injections).
-			if cfg.getSteeringMessages != nil {
-				steering := cfg.getSteeringMessages()
-				for _, m := range steering {
-					transcript = append(transcript, m)
-					newMessages = append(newMessages, m)
-					cfg.emit(Event{Kind: EventMessageStart, Timestamp: time.Now(), Data: MessageStartData{Message: m}})
-					cfg.emit(Event{Kind: EventMessageEnd, Timestamp: time.Now(), Data: MessageEndData{Message: m}})
-				}
-			}
-
-			// If a tool batch signalled early termination, stop regardless.
-			if earlyTerminate(toolResults) {
-				goto afterInner
-			}
+			continueTools = continueTools && !stop
 		}
-
-	afterInner:
-		// Outer loop polls follow-up messages. If there are any, append them
-		// and start a fresh inner loop; otherwise we're done.
-		if cfg.getFollowUpMessages == nil {
+		if toolTurn && cfg.maxToolIterations > 0 && toolRounds >= cfg.maxToolIterations {
+			if !continueTools {
+				return nil // An explicit stop on the last allowed batch completed normally.
+			}
+			runErr = toolIterationLimitError(cfg.maxToolIterations)
 			break
 		}
-		followUps := cfg.getFollowUpMessages()
-		if len(followUps) == 0 {
-			break
+
+		pending := cfg.getSteeringMessages()
+		if len(pending) == 0 && !continueTools {
+			pending = cfg.getFollowUpMessages()
+			if len(pending) == 0 {
+				return nil
+			}
 		}
-		for _, m := range followUps {
-			transcript = append(transcript, m)
-			newMessages = append(newMessages, m)
-			cfg.emit(Event{Kind: EventMessageStart, Timestamp: time.Now(), Data: MessageStartData{Message: m}})
-			cfg.emit(Event{Kind: EventMessageEnd, Timestamp: time.Now(), Data: MessageEndData{Message: m}})
+		for _, message := range pending {
+			record(message)
 		}
 	}
 
-	cfg.emitAgentEnd(newMessages)
-	return newMessages, nil
+	// A failure between model calls has no streamed message of its own.
+	record(WrapLLM(cfg.failedAssistant(llm.AssistantMessage{}, runErr)))
+	return runErr
 }
 
-// runSingleTurn handles one LLM call + one tool batch. It returns the final
-// assistant message, the tool results it produced, and the list of messages
-// to append to the transcript (assistant first, then tool-result messages in
-// source order).
-func runSingleTurn(
-	ctx context.Context,
-	transcript []AgentMessage,
-	cfg loopConfig,
-) (llm.AssistantMessage, []llm.ToolResultMessage, []AgentMessage, error) {
-	// 1. transformContext → convertToLlm
+func (cfg loopConfig) failedAssistant(msg llm.AssistantMessage, err error) llm.AssistantMessage {
+	msg.Content = slices.DeleteFunc(slices.Clone(msg.Content), func(c llm.Content) bool { _, ok := c.(llm.ToolCallContent); return ok })
+	msg.ProviderState = nil
+	msg.StopReason = llm.StopReasonError
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		msg.StopReason = llm.StopReasonAborted
+	}
+	msg.ErrorMessage = cmp.Or(msg.ErrorMessage, err.Error())
+	msg.API = cmp.Or(msg.API, cfg.model.API)
+	msg.Provider = cmp.Or(msg.Provider, cfg.model.Provider)
+	msg.Model = cmp.Or(msg.Model, cfg.model.ID)
+	if msg.Timestamp.IsZero() {
+		msg.Timestamp = time.Now()
+	}
+	return msg
+}
+
+func requestAssistant(ctx context.Context, transcript []AgentMessage, cfg loopConfig) (llm.AssistantMessage, error) {
 	prepared := transcript
 	if cfg.transformContext != nil {
 		out, err := cfg.transformContext(ctx, cloneMessages(prepared))
 		if err != nil {
-			return llm.AssistantMessage{}, nil, nil, mapRuntimeError(err, "transformContext")
+			return llm.AssistantMessage{}, mapRuntimeError(err, "transformContext")
 		}
 		prepared = out
 	}
 
 	llmMessages, err := cfg.convertToLLM(prepared)
 	if err != nil {
-		return llm.AssistantMessage{}, nil, nil, mapRuntimeError(err, "convertToLLM")
+		return llm.AssistantMessage{}, mapRuntimeError(err, "convertToLLM")
 	}
 
-	// 2. Resolve API key if needed.
 	apiKey := ""
 	if cfg.getAPIKey != nil {
 		apiKey, err = cfg.getAPIKey(ctx, cfg.model.Provider)
 		if err != nil {
-			return llm.AssistantMessage{}, nil, nil, mapGetAPIKeyError(err, cfg.model.Provider)
+			return llm.AssistantMessage{}, mapGetAPIKeyError(err, cfg.model.Provider)
 		}
 	}
 
-	// 3. Run the stream and consume events. The stream function itself must
-	//    not throw; failures come back as terminal StreamEventError.
 	streamOpts := llm.StreamOptions{
 		Reasoning:   cfg.thinkingLevel,
 		SessionID:   cfg.sessionID,
@@ -231,54 +171,22 @@ func runSingleTurn(
 		MaxTokens:   cfg.maxTokens,
 	}
 	llmCtx := llm.Context{
-		SystemPrompt: "",
+		SystemPrompt: cfg.systemPrompt(),
 		Messages:     llmMessages,
 		Tools:        toolDefs(cfg.tools),
 	}
-	// Extract the system prompt from the wrapped context if the caller chose
-	// to express it as a system message. We accept it as the convention that
-	// convertToLLM may emit a system message or leave SystemPrompt empty.
-	stream := cfg.streamFn(ctx, cfg.model, llmCtx, streamOpts)
-
-	assistant, err := consumeStream(ctx, stream, cfg)
-	if err != nil {
-		// consumeStream marks an aborted partial with StopReasonAborted and
-		// returns whatever was streamed up to the cancel point. Emit it as a
-		// real assistant message so downstream persistence / UI sees the
-		// truncated turn rather than silently losing the work.
-		if assistant.StopReason == llm.StopReasonAborted {
-			assistantMsg := WrapLLM(assistant)
-			cfg.emit(Event{Kind: EventMessageStart, Timestamp: time.Now(), Data: MessageStartData{Message: assistantMsg}})
-			cfg.emit(Event{Kind: EventMessageEnd, Timestamp: time.Now(), Data: MessageEndData{Message: assistantMsg}})
-			return assistant, nil, []AgentMessage{assistantMsg}, err
+	if window := cfg.model.ContextWindow; window > 0 {
+		if streamOpts.MaxTokens <= 0 {
+			streamOpts.MaxTokens = cfg.model.MaxTokens
+			if streamOpts.MaxTokens <= 0 {
+				streamOpts.MaxTokens = min(4096, max(1, window/4))
+			}
 		}
-		return llm.AssistantMessage{}, nil, nil, err
+		if err := fitContextWindow(&llmCtx, window, streamOpts.MaxTokens); err != nil {
+			return llm.AssistantMessage{}, err
+		}
 	}
-
-	// 4. Record the assistant message.
-	assistantMsg := WrapLLM(assistant)
-	appended := []AgentMessage{assistantMsg}
-	cfg.emit(Event{Kind: EventMessageStart, Timestamp: time.Now(), Data: MessageStartData{Message: assistantMsg}})
-	cfg.emit(Event{Kind: EventMessageEnd, Timestamp: time.Now(), Data: MessageEndData{Message: assistantMsg}})
-
-	// 5. If the model requested tools, execute the batch.
-	if assistant.StopReason != llm.StopReasonToolUse {
-		return assistant, nil, appended, nil
-	}
-
-	toolResults, err := executeToolBatch(ctx, assistant, cfg)
-	if err != nil {
-		return assistant, nil, appended, err
-	}
-
-	for _, tr := range toolResults {
-		m := WrapLLM(tr)
-		appended = append(appended, m)
-		cfg.emit(Event{Kind: EventMessageStart, Timestamp: time.Now(), Data: MessageStartData{Message: m}})
-		cfg.emit(Event{Kind: EventMessageEnd, Timestamp: time.Now(), Data: MessageEndData{Message: m}})
-	}
-
-	return assistant, toolResults, appended, nil
+	return consumeStream(ctx, cfg.streamFn(ctx, cfg.model, llmCtx, streamOpts), cfg)
 }
 
 // consumeStream accumulates StreamEvent values into an AssistantMessage while
@@ -297,24 +205,16 @@ func consumeStream(
 	for {
 		select {
 		case <-ctx.Done():
-			// Mark the partial as aborted so callers that want to persist
-			// whatever was streamed so far (text/thinking blocks, in-progress
-			// tool calls) can distinguish "user hit ctrl+c" from a provider
-			// error. pi-mono does the same in agent.ts handleRunFailure.
-			err := ctx.Err()
-			partial.StopReason = llm.StopReasonAborted
-			if err != nil {
-				partial.ErrorMessage = err.Error()
-			}
-			return partial, err
+			return partial, ctx.Err()
 		case ev, ok := <-stream:
+			if err := ctx.Err(); err != nil {
+				return partial, err
+			}
 			if !ok {
-				// Channel closed without a terminal event — treat as error.
-				partial.StopReason = llm.StopReasonError
-				partial.ErrorMessage = "stream closed without terminal event"
-				return partial, nil
+				return partial, mapProviderError(nil, "stream closed without terminal event")
 			}
 
+			previousContent := partial.Content
 			if ev.Partial != nil {
 				partial = *ev.Partial
 			}
@@ -328,250 +228,36 @@ func consumeStream(
 				},
 			})
 
-			switch ev.Kind {
-			case llm.StreamEventDone:
-				if ev.Message != nil {
-					return *ev.Message, nil
-				}
+			if ev.Kind != llm.StreamEventDone && ev.Kind != llm.StreamEventError {
+				continue
+			}
+			if len(partial.Content) > 0 {
+				previousContent = partial.Content
+			}
+			if ev.Message != nil {
+				partial = *ev.Message
+			}
+			if ev.StopReason == llm.StopReasonAborted || (ev.StopReason != "" && (ev.Message == nil || partial.StopReason == "")) {
 				partial.StopReason = ev.StopReason
-				return partial, nil
-			case llm.StreamEventError:
-				if ev.Message != nil {
-					return *ev.Message, nil
+			}
+			if ev.Kind == llm.StreamEventError || partial.StopReason == llm.StopReasonError || partial.StopReason == llm.StopReasonAborted {
+				if len(partial.Content) == 0 {
+					partial.Content = previousContent
 				}
-				partial.StopReason = llm.StopReasonError
-				partial.ErrorMessage = ev.ErrorMessage
-				// Map provider errors to structured errors
-				return partial, mapProviderError(nil, ev.ErrorMessage)
-			}
-		}
-	}
-}
-
-// executeToolBatch runs the tool calls referenced by the assistant message
-// according to the configured execution mode. It always returns tool-result
-// messages in the same order as the tool calls on the assistant message.
-func executeToolBatch(
-	ctx context.Context,
-	assistant llm.AssistantMessage,
-	cfg loopConfig,
-) ([]llm.ToolResultMessage, error) {
-	calls := collectToolCalls(assistant)
-	if len(calls) == 0 {
-		return nil, nil
-	}
-
-	// Prepare per-call info (looked-up tool + prepared args + optional block).
-	type prep struct {
-		call    llm.ToolCallContent
-		tool    tool.AgentTool
-		args    map[string]any
-		isError bool
-		content []llm.Content
-	}
-	preps := make([]prep, len(calls))
-
-	for i, c := range calls {
-		tl := lookupTool(cfg, c.Name)
-		if tl == nil {
-			preps[i] = prep{
-				call:    c,
-				isError: true,
-				content: []llm.Content{llm.TextContent{Text: fmt.Sprintf("tool not found: %s", c.Name)}},
-			}
-			continue
-		}
-
-		args := c.Arguments
-		prepared, err := tl.PrepareArguments(args)
-		if err != nil {
-			preps[i] = prep{
-				call:    c,
-				tool:    tl,
-				isError: true,
-				content: []llm.Content{llm.TextContent{Text: fmt.Sprintf("argument preparation failed: %v", err)}},
-			}
-			continue
-		}
-
-		// beforeToolCall hook.
-		if cfg.beforeToolCall != nil {
-			res, err := cfg.beforeToolCall(ctx, BeforeToolCallContext{
-				Assistant: assistant,
-				ToolCall:  c,
-				Args:      prepared,
-			})
-			if err != nil {
-				preps[i] = prep{
-					call:    c,
-					tool:    tl,
-					args:    prepared,
-					isError: true,
-					content: []llm.Content{llm.TextContent{Text: fmt.Sprintf("beforeToolCall error: %v", err)}},
+				if partial.StopReason == llm.StopReasonAborted {
+					return partial, context.Canceled
 				}
-				continue
-			}
-			if res != nil && res.Block {
-				reason := res.Reason
-				if reason == "" {
-					reason = "tool call blocked"
+				reason := cmp.Or(partial.ErrorMessage, ev.ErrorMessage)
+				if reason == "" && ev.Err != nil {
+					reason = ev.Err.Error()
 				}
-				preps[i] = prep{
-					call:    c,
-					tool:    tl,
-					args:    prepared,
-					isError: true,
-					content: []llm.Content{llm.TextContent{Text: reason}},
-				}
-				continue
+				reason = cmp.Or(reason, "provider stream failed")
+				partial.ErrorMessage = reason
+				return partial, mapProviderError(ev.Err, reason)
 			}
-		}
-
-		preps[i] = prep{call: c, tool: tl, args: prepared}
-	}
-
-	// Execute.
-	results := make([]llm.ToolResultMessage, len(preps))
-
-	execOne := func(i int) {
-		p := preps[i]
-
-		// Pre-resolved error (tool missing / validation / hook block).
-		if p.isError {
-			results[i] = llm.ToolResultMessage{
-				ToolCallID: p.call.ID,
-				ToolName:   p.call.Name,
-				Content:    p.content,
-				IsError:    true,
-				Timestamp:  time.Now(),
-			}
-			cfg.emit(Event{Kind: EventToolExecutionStart, Timestamp: time.Now(), Data: ToolStartData{
-				ToolCallID: p.call.ID, ToolName: p.call.Name, Args: p.args,
-			}})
-			cfg.emit(Event{Kind: EventToolExecutionEnd, Timestamp: time.Now(), Data: ToolEndData{
-				ToolCallID: p.call.ID, ToolName: p.call.Name, Result: p.content, IsError: true,
-			}})
-			return
-		}
-
-		cfg.emit(Event{Kind: EventToolExecutionStart, Timestamp: time.Now(), Data: ToolStartData{
-			ToolCallID: p.call.ID, ToolName: p.call.Name, Args: p.args,
-		}})
-
-		update := func(partial tool.Result) {
-			cfg.emit(Event{Kind: EventToolExecUpdate, Timestamp: time.Now(), Data: ToolUpdateData{
-				ToolCallID: p.call.ID, ToolName: p.call.Name, Args: p.args, Partial: partial,
-			}})
-		}
-
-		res, err := p.tool.Execute(ctx, p.call.ID, p.args, update)
-
-		var resultMsg llm.ToolResultMessage
-		var isError bool
-
-		if err != nil {
-			isError = true
-			resultMsg = llm.ToolResultMessage{
-				ToolCallID: p.call.ID,
-				ToolName:   p.call.Name,
-				Content:    []llm.Content{llm.TextContent{Text: err.Error()}},
-				IsError:    true,
-				Timestamp:  time.Now(),
-			}
-		} else {
-			if res == nil {
-				res = &tool.Result{}
-			}
-			resultMsg = llm.ToolResultMessage{
-				ToolCallID: p.call.ID,
-				ToolName:   p.call.Name,
-				Content:    res.Content,
-				Details:    res.Details,
-				IsError:    false,
-				Terminate:  res.Terminate,
-				Timestamp:  time.Now(),
-			}
-		}
-
-		// afterToolCall hook.
-		if cfg.afterToolCall != nil {
-			hookRes, hookErr := cfg.afterToolCall(ctx, AfterToolCallContext{
-				Assistant: assistant,
-				ToolCall:  p.call,
-				Args:      p.args,
-				Result: &tool.Result{
-					Content:   resultMsg.Content,
-					Details:   resultMsg.Details,
-					Terminate: resultMsg.Terminate,
-				},
-				IsError: isError,
-			})
-			if hookErr == nil && hookRes != nil {
-				if hookRes.Content != nil {
-					resultMsg.Content = hookRes.Content
-				}
-				if hookRes.Details != nil {
-					resultMsg.Details = hookRes.Details
-				}
-				if hookRes.IsError != nil {
-					resultMsg.IsError = *hookRes.IsError
-					isError = *hookRes.IsError
-				}
-				if hookRes.Terminate != nil {
-					resultMsg.Terminate = *hookRes.Terminate
-				}
-			}
-		}
-
-		results[i] = resultMsg
-
-		cfg.emit(Event{Kind: EventToolExecutionEnd, Timestamp: time.Now(), Data: ToolEndData{
-			ToolCallID: p.call.ID, ToolName: p.call.Name, Result: resultMsg.Content, IsError: isError,
-		}})
-	}
-
-	if cfg.toolExecution == tool.ExecutionParallel {
-		var wg sync.WaitGroup
-		for i := range preps {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				execOne(idx)
-			}(i)
-		}
-		wg.Wait()
-	} else {
-		for i := range preps {
-			execOne(i)
+			return partial, nil
 		}
 	}
-
-	return results, nil
-}
-
-func resultTerminate(r *tool.Result) bool {
-	if r == nil {
-		return false
-	}
-	return r.Terminate
-}
-
-// collectToolCalls extracts the tool_call blocks from an assistant message.
-func collectToolCalls(m llm.AssistantMessage) []llm.ToolCallContent {
-	var out []llm.ToolCallContent
-	for _, block := range m.Content {
-		if tc, ok := block.(llm.ToolCallContent); ok {
-			out = append(out, tc)
-		}
-	}
-	return out
-}
-
-func lookupTool(cfg loopConfig, name string) tool.AgentTool {
-	if t, ok := cfg.toolIndex[name]; ok {
-		return t
-	}
-	return nil
 }
 
 // earlyTerminate reports whether every tool result in the batch is flagged

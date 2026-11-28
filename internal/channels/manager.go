@@ -2,10 +2,13 @@ package channels
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"ori/internal/bus"
+	"ori/internal/config"
 )
 
 type Manager struct {
@@ -63,4 +66,42 @@ func (m *Manager) List() []Channel {
 		list = append(list, ch)
 	}
 	return list
+}
+
+// Send delivers directly to the selected adapter or to the local CLI output queue.
+func (m *Manager) Send(ctx context.Context, msg bus.OutboundMessage) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if msg.Channel == "cli" {
+		return m.bus.SendOutbound(ctx, msg)
+	}
+	ch := m.Get(msg.Channel)
+	if ch == nil {
+		return fmt.Errorf("channel %q is not configured", msg.Channel)
+	}
+	return ch.Send(ctx, msg)
+}
+
+// Setup pairs an adapter with its effective configuration status.
+type Setup struct {
+	Adapter Channel
+	Enabled bool
+}
+
+// Setups lists the built-in channels in display order for both the CLI and startup.
+func Setups(settings config.ChannelsConfig, b bus.MessageBus) []Setup {
+	cfg := settings.Resolved()
+	return []Setup{
+		{NewTelegramChannel(cfg.Telegram, b), cfg.Telegram.Token != ""},
+		{NewDiscordChannel(cfg.Discord, b), cfg.Discord.Token != ""},
+		{NewSlackChannel(cfg.Slack, b), cfg.Slack.Token != ""},
+		{NewFeishuChannel(cfg.Feishu, b), cfg.Feishu.AppID != ""},
+		{NewDingTalkChannel(cfg.DingTalk, b), cfg.DingTalk.ClientID != ""},
+		{NewWeComChannel(cfg.WeCom, b), cfg.WeCom.CorpID != ""},
+		{NewQQChannel(cfg.QQ, b), cfg.QQ.AppID != ""},
+		{NewWhatsAppChannel(cfg.WhatsApp, b), cfg.WhatsApp.BridgeURL != ""},
+		{NewEmailChannel(cfg.Email, b), cfg.Email.IMAPHost != ""},
+		{NewMatrixChannel(cfg.Matrix, b), cfg.Matrix.Homeserver != ""},
+		{NewMochatChannel(cfg.Mochat, b), cfg.Mochat.APIURL != ""},
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -536,5 +537,50 @@ func TestEscapeXML(t *testing.T) {
 		if result != tt.expected {
 			t.Errorf("escapeXML(%q) = %q, want %q", tt.input, result, tt.expected)
 		}
+	}
+}
+
+func TestConcurrentSkillListing(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	loader := NewSkillLoader(filepath.Join(root, "skills"), "")
+	const readers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 5 {
+				if len(loader.ListAllSkills(false)) == 0 || !strings.Contains(loader.BuildSkillsSummary(), "<name>cron</name>") {
+					t.Error("embedded cron skill missing during concurrent listing")
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestDiscoverSymlinkedSkill(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".agents", "skills")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	writeSkillFile(t, filepath.Join(target, "SKILL.md"), "---\nname: linked\ndescription: Linked skill\n---\nInstructions.")
+	for name, path := range map[string]string{"a-linked": target, "b-cycle": dir, "c-missing": filepath.Join(home, "missing")} {
+		if err := os.Symlink(path, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSkillFile(t, filepath.Join(dir, "z-next", "SKILL.md"), "---\nname: next\ndescription: Next skill\n---\nInstructions.")
+	loader := NewSkillLoader("", filepath.Join(home, "no-builtins"))
+	if got := loader.ListSkillNames(false); len(got) != 2 || got[0] != "linked" || got[1] != "next" {
+		t.Fatalf("discovered skills %v", got)
 	}
 }

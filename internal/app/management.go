@@ -2,19 +2,21 @@ package app
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
+	"log/slog"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ori/internal/config"
 	"ori/internal/session"
 	"ori/internal/skills"
 	"ori/internal/tool"
-	legacytools "ori/internal/tools"
+	"ori/internal/tools/mcp"
 )
 
 const (
@@ -31,14 +33,15 @@ const (
 // ManagementService owns user-facing management operations for TUI panels and
 // slash-command text fallbacks.
 type ManagementService struct {
-	cfg          *config.Config
-	configPath   string
-	mcpPath      string
-	skillLoader  *skills.SkillLoader
-	sessionStore session.SessionStore
-	mcpManager   *legacytools.MCPManager
-	toolRegistry tool.Registry
-	hotApply     func() error
+	cfg             *config.Config
+	configPath      string
+	mcpPath         string
+	skillLoader     *skills.SkillLoader
+	sessionStore    session.SessionStore
+	mcpManager      *mcp.MCPManager
+	toolRegistry    tool.Registry
+	configMu        sync.Mutex
+	prepareHotApply func(config.AgentDefaults) (func(), error)
 }
 
 // ManagementOptions configures a ManagementService.
@@ -48,9 +51,10 @@ type ManagementOptions struct {
 	MCPPath      string
 	SkillLoader  *skills.SkillLoader
 	SessionStore session.SessionStore
-	MCPManager   *legacytools.MCPManager
+	MCPManager   *mcp.MCPManager
 	ToolRegistry tool.Registry
-	HotApply     func() error
+	// PrepareHotApply validates a candidate and returns the action to run after a successful save.
+	PrepareHotApply func(config.AgentDefaults) (func(), error)
 }
 
 // MCPServerView is a stable TUI-friendly server snapshot.
@@ -87,18 +91,17 @@ type ConfigFieldView struct {
 type SessionView struct {
 	Key                string
 	Current            bool
-	CreatedAt          string
-	UpdatedAt          string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 	MessageCount       int
 	LastMessagePreview string
 }
 
 // SessionToolCallView is a TUI-friendly persisted assistant tool call.
 type SessionToolCallView struct {
-	ID           string
-	Name         string
-	Arguments    string
-	ArgumentsMap map[string]any
+	ID        string
+	Name      string
+	Arguments map[string]any
 }
 
 // SessionMessageView is a TUI-friendly persisted transcript message.
@@ -130,14 +133,14 @@ func NewManagementService(opts ManagementOptions) *ManagementService {
 		mcpPath = config.DefaultMCPConfigPath(home)
 	}
 	s := &ManagementService{
-		cfg:          cfg,
-		configPath:   configPath,
-		mcpPath:      mcpPath,
-		skillLoader:  opts.SkillLoader,
-		sessionStore: opts.SessionStore,
-		mcpManager:   opts.MCPManager,
-		toolRegistry: opts.ToolRegistry,
-		hotApply:     opts.HotApply,
+		cfg:             cfg,
+		configPath:      configPath,
+		mcpPath:         mcpPath,
+		skillLoader:     opts.SkillLoader,
+		sessionStore:    opts.SessionStore,
+		mcpManager:      opts.MCPManager,
+		toolRegistry:    opts.ToolRegistry,
+		prepareHotApply: opts.PrepareHotApply,
 	}
 	if s.mcpManager != nil && s.toolRegistry != nil {
 		s.mcpManager.SetMetadataChangeHook(s.refreshMCPDirectTools)
@@ -153,18 +156,14 @@ func (s *ManagementService) Sessions(currentKey string) []SessionView {
 	return sessionViews(s.sessionStore.List(), currentKey)
 }
 
-// FormatSessionStatus returns a plain text session list fallback.
-func (s *ManagementService) FormatSessionStatus(currentKey string) string {
-	return formatSessionStatus(s.Sessions(currentKey))
-}
-
 // SessionMessages returns the full persisted transcript for a session.
 func (s *ManagementService) SessionMessages(key string) []SessionMessageView {
 	if s == nil || s.sessionStore == nil || key == "" {
 		return nil
 	}
-	sess := s.sessionStore.GetOrCreate(key)
-	if sess == nil {
+	sess, err := s.sessionStore.GetOrCreate(key)
+	if err != nil {
+		slog.Warn("could not read session history", "key", key, "error", err)
 		return nil
 	}
 	return sessionMessageViews(sess.Messages)
@@ -176,8 +175,8 @@ func sessionViews(infos []session.SessionInfo, currentKey string) []SessionView 
 		out = append(out, SessionView{
 			Key:                info.Key,
 			Current:            info.Key == currentKey,
-			CreatedAt:          formatSessionTime(info.CreatedAt),
-			UpdatedAt:          formatSessionTime(info.UpdatedAt),
+			CreatedAt:          info.CreatedAt,
+			UpdatedAt:          info.UpdatedAt,
 			MessageCount:       info.MessageCount,
 			LastMessagePreview: info.LastMessagePreview,
 		})
@@ -185,37 +184,10 @@ func sessionViews(infos []session.SessionInfo, currentKey string) []SessionView 
 	return out
 }
 
-func formatSessionStatus(items []SessionView) string {
-	if len(items) == 0 {
-		return "No sessions found."
-	}
-	lines := []string{"Sessions:"}
-	for _, item := range items {
-		current := ""
-		if item.Current {
-			current = " (current)"
-		}
-		line := fmt.Sprintf("%s%s: messages=%d, updated=%s",
-			item.Key, current, item.MessageCount, item.UpdatedAt)
-		if item.LastMessagePreview != "" {
-			line += ", last_user=" + item.LastMessagePreview
-		}
-		lines = append(lines, line)
-	}
-	return strings.Join(lines, "\n")
-}
-
-func formatSessionTime(t time.Time) string {
-	if t.IsZero() {
-		return "unknown"
-	}
-	return t.Local().Format("2006-01-02 15:04:05")
-}
-
 func sessionMessageViews(messages []session.Message) []SessionMessageView {
 	out := make([]SessionMessageView, 0, len(messages))
 	for _, msg := range messages {
-		content, reasoning := sessionContentView(msg.Content)
+		content, reasoning := assistantDisplayContent(msg.Content)
 		view := SessionMessageView{
 			Role:       msg.Role,
 			Content:    content,
@@ -225,71 +197,15 @@ func sessionMessageViews(messages []session.Message) []SessionMessageView {
 		}
 		for _, tc := range msg.ToolCalls {
 			view.ToolCalls = append(view.ToolCalls, SessionToolCallView{
-				ID:           tc.ID,
-				Name:         tc.Name,
-				Arguments:    sessionArgumentsText(tc.Arguments),
-				ArgumentsMap: tc.Arguments,
+				ID:        tc.ID,
+				Name:      tc.Name,
+				Arguments: tc.Arguments,
 			})
 		}
 		out = append(out, view)
 	}
 	return out
 }
-
-func sessionArgumentsText(args map[string]any) string {
-	if len(args) == 0 {
-		return ""
-	}
-	data, err := json.Marshal(args)
-	if err != nil {
-		return fmt.Sprint(args)
-	}
-	return string(data)
-}
-
-func sessionContentView(content any) (string, string) {
-	switch v := content.(type) {
-	case string:
-		return v, ""
-	case []any:
-		textParts := make([]string, 0, len(v))
-		reasoningParts := make([]string, 0, len(v))
-		for _, item := range v {
-			text, reasoning := sessionContentView(item)
-			if text != "" {
-				textParts = append(textParts, text)
-			}
-			if reasoning != "" {
-				reasoningParts = append(reasoningParts, reasoning)
-			}
-		}
-		return strings.Join(textParts, "\n"), strings.Join(reasoningParts, "\n")
-	case map[string]any:
-		kind, _ := v["type"].(string)
-		if kind == "thinking" {
-			thinking, _ := v["thinking"].(string)
-			return "", thinking
-		}
-		for _, key := range []string{"text", "content", "input_text"} {
-			if text, ok := v[key].(string); ok {
-				return text, ""
-			}
-		}
-		data, err := json.Marshal(v)
-		if err != nil {
-			return fmt.Sprint(v), ""
-		}
-		return string(data), ""
-	default:
-		if content == nil {
-			return "", ""
-		}
-		return fmt.Sprint(content), ""
-	}
-}
-
-// SetHotApply installs the callback used after runtime-affecting saves.
-func (s *ManagementService) SetHotApply(fn func() error) { s.hotApply = fn }
 
 // MCPServers returns the configured MCP servers.
 func (s *ManagementService) MCPServers() []MCPServerView {
@@ -314,37 +230,13 @@ func (s *ManagementService) MCPServers() []MCPServerView {
 	return out
 }
 
-// FormatMCPStatus returns a plain text command fallback.
-func (s *ManagementService) FormatMCPStatus() string {
-	servers := s.MCPServers()
-	if len(servers) == 0 {
-		return "No MCP servers configured."
-	}
-	lines := []string{"MCP servers:"}
-	for _, item := range servers {
-		enabled := "disabled"
-		if item.Enabled {
-			enabled = "enabled"
-		}
-		state := "disconnected"
-		if item.Connected {
-			state = "connected"
-		}
-		line := fmt.Sprintf("%s: %s, %s, lifecycle=%s, tools=%d, resources=%d, prompts=%d",
-			item.Name, enabled, state, item.Lifecycle, item.Tools, item.Resources, item.Prompts)
-		if item.LastError != "" {
-			line += ", last_error=" + item.LastError
-		}
-		lines = append(lines, line)
-	}
-	return strings.Join(lines, "\n")
-}
-
 // ToggleMCPServer persists and applies a server enabled toggle.
-func (s *ManagementService) ToggleMCPServer(ctx context.Context, name string) (string, error) {
+func (s *ManagementService) ToggleMCPServer(ctx context.Context, name string) (bool, error) {
 	if s == nil || s.mcpManager == nil {
-		return "", fmt.Errorf("MCP manager is not available")
+		return false, fmt.Errorf("MCP manager is not available")
 	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	var current *MCPServerView
 	for _, item := range s.MCPServers() {
 		if item.Name == name {
@@ -354,46 +246,44 @@ func (s *ManagementService) ToggleMCPServer(ctx context.Context, name string) (s
 		}
 	}
 	if current == nil {
-		return "", fmt.Errorf("MCP server not found: %s", name)
+		return false, fmt.Errorf("MCP server not found: %s", name)
 	}
 	next := !current.Enabled
-	if err := s.mcpManager.SetServerEnabled(ctx, name, next); err != nil {
-		return "", err
-	}
 	if s.mcpPath != "" {
 		if err := config.PatchMCPServerEnabled(s.mcpPath, name, next); err != nil {
-			return "", err
+			return false, err
 		}
 	}
-	s.refreshMCPDirectTools()
-	if next {
-		return "enabled " + name, nil
+	defer s.refreshMCPDirectTools()
+	if err := s.mcpManager.SetServerEnabled(ctx, name, next); err != nil {
+		return false, err
 	}
-	return "disabled " + name, nil
+
+	return next, nil
 }
 
 // RefreshMCPServer connects a server and refreshes metadata.
-func (s *ManagementService) RefreshMCPServer(ctx context.Context, name string) (string, error) {
+func (s *ManagementService) RefreshMCPServer(ctx context.Context, name string) error {
 	if s == nil || s.mcpManager == nil {
-		return "", fmt.Errorf("MCP manager is not available")
+		return fmt.Errorf("MCP manager is not available")
 	}
 	if err := s.mcpManager.ConnectServer(ctx, name); err != nil {
-		return "", err
+		return err
 	}
 	s.refreshMCPDirectTools()
-	return "refreshed " + name, nil
+	return nil
 }
 
 func (s *ManagementService) refreshMCPDirectTools() {
 	refreshMCPDirectTools(s.toolRegistry, s.mcpManager)
 }
 
-func refreshMCPDirectTools(reg tool.Registry, manager *legacytools.MCPManager) {
+func refreshMCPDirectTools(reg tool.Registry, manager *mcp.MCPManager) {
 	if reg == nil || manager == nil {
 		return
 	}
 	for _, t := range reg.All() {
-		if legacytools.IsMCPDirectTool(t) {
+		if mcp.IsMCPDirectTool(t) {
 			reg.Unregister(t.Name())
 		}
 	}
@@ -422,19 +312,13 @@ func (s *ManagementService) Skills() []SkillView {
 	return out
 }
 
-// FormatSkillStatus returns a plain text command fallback.
-func (s *ManagementService) FormatSkillStatus() string {
-	if s == nil || s.skillLoader == nil {
-		return "No skills found."
-	}
-	return skills.FormatSkillList(s.skillLoader.ListAllSkills(false))
-}
-
 // ToggleSkill persists and applies a skill visibility toggle.
-func (s *ManagementService) ToggleSkill(name string) (string, error) {
+func (s *ManagementService) ToggleSkill(name string) (bool, error) {
 	if s == nil || s.skillLoader == nil {
-		return "", fmt.Errorf("skill loader is not available")
+		return false, fmt.Errorf("skill loader is not available")
 	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	disabled := map[string]bool{}
 	for _, item := range s.cfg.Skills.Disabled {
 		disabled[item] = true
@@ -449,24 +333,23 @@ func (s *ManagementService) ToggleSkill(name string) (string, error) {
 		next = append(next, item)
 	}
 	sort.Strings(next)
-	s.cfg.Skills.Disabled = next
-	s.skillLoader.SetDisabled(next)
+	apply, err := s.prepareSettings(s.cfg.Agents)
+	if err != nil {
+		return false, err
+	}
 	if s.configPath != "" {
-		if err := config.PatchJSONFile(s.configPath, map[string]any{
+		if err := config.PatchConfigFile(s.configPath, map[string]any{
 			"skills": map[string]any{"disabled": next},
 		}); err != nil {
-			return "", err
+			return false, err
 		}
 	}
-	if s.hotApply != nil {
-		if err := s.hotApply(); err != nil {
-			return "", err
-		}
+	s.cfg.Skills.Disabled = next
+	s.skillLoader.SetDisabled(next)
+	if apply != nil {
+		apply()
 	}
-	if disabled[name] {
-		return "disabled " + name, nil
-	}
-	return "enabled " + name, nil
+	return !disabled[name], nil
 }
 
 // ConfigFields returns editable common config fields.
@@ -474,9 +357,15 @@ func (s *ManagementService) ConfigFields() []ConfigFieldView {
 	if s == nil || s.cfg == nil {
 		return nil
 	}
-	cfg := s.cfg
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	return configFields(s.cfg)
+}
+
+func configFields(cfg *config.Config) []ConfigFieldView {
 	return []ConfigFieldView{
 		{Key: "agents.provider", Label: "Provider", Value: cfg.Agents.Provider, Kind: "string"},
+		{Key: "agents.api", Label: "Protocol override", Value: cfg.Agents.API, Kind: "string"},
 		{Key: "agents.model", Label: "Model", Value: cfg.Agents.Model, Kind: "string"},
 		{Key: "agents.enable_reasoning", Label: "Reasoning", Value: strconv.FormatBool(cfg.Agents.EnableReasoning), Kind: "bool"},
 		{Key: "agents.reasoning_effort", Label: "Reasoning effort", Value: cfg.Agents.ReasoningEffort, Kind: "string"},
@@ -491,34 +380,17 @@ func (s *ManagementService) ConfigFields() []ConfigFieldView {
 	}
 }
 
-// FormatConfigStatus returns a plain text command fallback.
-func (s *ManagementService) FormatConfigStatus() string {
-	fields := s.ConfigFields()
-	if len(fields) == 0 {
-		return "No configurable fields available."
-	}
-	lines := []string{"Config:"}
-	for _, field := range fields {
-		value := field.Value
-		if value == "" {
-			value = "(empty)"
-		}
-		if field.RestartRequired {
-			value += " (restart required after change)"
-		}
-		lines = append(lines, fmt.Sprintf("%s: %s", field.Key, value))
-	}
-	return strings.Join(lines, "\n")
-}
-
 // SaveConfigFields validates and persists edited config field values.
 func (s *ManagementService) SaveConfigFields(values map[string]string) (bool, error) {
 	if s == nil || s.cfg == nil {
 		return false, fmt.Errorf("config is not available")
 	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	next := *s.cfg
 	restartRequired := false
 	patch := map[string]any{}
-	for _, field := range s.ConfigFields() {
+	for _, field := range configFields(&next) {
 		raw, ok := values[field.Key]
 		if !ok {
 			continue
@@ -530,20 +402,30 @@ func (s *ManagementService) SaveConfigFields(values map[string]string) (bool, er
 		if field.RestartRequired {
 			restartRequired = true
 		}
-		applyConfigValue(s.cfg, field.Key, value)
+		applyConfigValue(&next, field.Key, value)
 		addConfigPatchValue(patch, field.Key, value)
 	}
+	apply, err := s.prepareSettings(next.Agents)
+	if err != nil {
+		return false, err
+	}
 	if s.configPath != "" {
-		if err := config.PatchJSONFile(s.configPath, patch); err != nil {
+		if err := config.PatchConfigFile(s.configPath, patch); err != nil {
 			return false, err
 		}
 	}
-	if s.hotApply != nil {
-		if err := s.hotApply(); err != nil {
-			return false, err
-		}
+	s.cfg.Agents, s.cfg.Tools, s.cfg.Gateway = next.Agents, next.Tools, next.Gateway
+	if apply != nil {
+		apply()
 	}
 	return restartRequired, nil
+}
+
+func (s *ManagementService) prepareSettings(settings config.AgentDefaults) (func(), error) {
+	if s.prepareHotApply == nil {
+		return nil, nil
+	}
+	return s.prepareHotApply(settings)
 }
 
 func parseConfigField(field ConfigFieldView, raw string) (any, error) {
@@ -576,6 +458,8 @@ func applyConfigValue(cfg *config.Config, key string, value any) {
 	switch key {
 	case "agents.provider":
 		cfg.Agents.Provider = value.(string)
+	case "agents.api":
+		cfg.Agents.API = value.(string)
 	case "agents.model":
 		cfg.Agents.Model = value.(string)
 	case "agents.enable_reasoning":

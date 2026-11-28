@@ -1,53 +1,23 @@
 package runtime
 
 import (
+	"context"
 	stderrors "errors"
 	"fmt"
-	"strings"
 
 	"ori/internal/errors"
 )
 
-// mapProviderError maps provider-related errors to structured errors.
-// It inspects the error message to determine the appropriate error code.
-func mapProviderError(err error, errorMessage string) error {
-	if err == nil && errorMessage == "" {
-		return nil
+// mapProviderError supplies a generic code for providers with text-only events.
+func mapProviderError(err error, message string) error {
+	var structured *errors.Error
+	if stderrors.As(err, &structured) || stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) {
+		return err
 	}
-
-	msg := errorMessage
-	if msg == "" && err != nil {
-		msg = err.Error()
+	if err != nil && message == "" {
+		message = err.Error()
 	}
-
-	// Check for API key missing errors
-	if strings.Contains(strings.ToLower(msg), "api key") {
-		provider := extractProvider(msg)
-		ctx := map[string]any{}
-		if provider != "" {
-			ctx["provider"] = provider
-		}
-		return errors.Wrap(
-			err,
-			errors.CategoryProvider,
-			errors.SeverityError,
-			errors.CodeProviderAPIKeyMissing,
-			"Provider API key is missing",
-			ctx,
-			false,
-		)
-	}
-
-	// Default to provider request failed
-	return errors.Wrap(
-		err,
-		errors.CategoryProvider,
-		errors.SeverityError,
-		errors.CodeProviderRequestFailed,
-		"Provider request failed: "+msg,
-		nil,
-		true,
-	)
+	return errors.Wrap(err, errors.CategoryProvider, errors.SeverityError, errors.CodeProviderRequestFailed, "Provider request failed: "+message, nil, true)
 }
 
 // mapRuntimeError maps runtime-related errors to structured errors.
@@ -100,14 +70,12 @@ func mapGetAPIKeyError(err error, provider string) error {
 	)
 }
 
-// extractProvider attempts to extract provider name from error message.
-func extractProvider(msg string) string {
-	lower := strings.ToLower(msg)
-	providers := []string{"anthropic", "openai", "google", "azure"}
-	for _, p := range providers {
-		if strings.Contains(lower, p) {
-			return p
-		}
-	}
-	return ""
+func toolIterationLimitError(limit int) error {
+	return errors.New(errors.CategoryRuntime, errors.SeverityWarning, errors.CodeRuntimeToolIterationLimit,
+		fmt.Sprintf("Stopped after reaching the limit of %d tool rounds.", limit))
+}
+
+func contextWindowError(window, outputTokens int) error {
+	return errors.New(errors.CategoryRuntime, errors.SeverityWarning, errors.CodeRuntimeContextOverflow,
+		fmt.Sprintf("The current request exceeds the estimated context budget (%d tokens, %d reserved for output).", window, outputTokens))
 }

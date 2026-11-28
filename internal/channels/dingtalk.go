@@ -3,20 +3,17 @@ package channels
 import (
 	"context"
 	"fmt"
+
 	"ori/internal/bus"
+	"ori/internal/config"
 )
 
-type DingTalkConfig struct {
-	ClientID     string
-	ClientSecret string
-}
-
 type DingTalkChannel struct {
-	config DingTalkConfig
+	config config.DingTalkConfig
 	bus    bus.MessageBus
 }
 
-func NewDingTalkChannel(config DingTalkConfig, bus bus.MessageBus) *DingTalkChannel {
+func NewDingTalkChannel(config config.DingTalkConfig, bus bus.MessageBus) *DingTalkChannel {
 	return &DingTalkChannel{config: config, bus: bus}
 }
 
@@ -27,6 +24,6 @@ func (c *DingTalkChannel) Start(ctx context.Context) error {
 	return nil // Not implemented
 }
 func (c *DingTalkChannel) Stop(ctx context.Context) error { return nil }
-func (c *DingTalkChannel) Send(msg bus.OutboundMessage) error {
+func (c *DingTalkChannel) Send(ctx context.Context, msg bus.OutboundMessage) error {
 	return fmt.Errorf("not implemented")
 }
