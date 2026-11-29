@@ -134,3 +134,30 @@ func TestApprovalPromptFoldsLongCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestBackgroundApprovalExpiryRestoresInputWithoutAgentEnd(t *testing.T) {
+	sent := make(chan bus.OutboundMessage, 1)
+	broker := appcore.NewCommandApprovals(func(_ context.Context, msg bus.OutboundMessage) error { sent <- msg; return nil }, 40*time.Millisecond)
+	m := newTestModel()
+	m.sessionKey = "cli:test"
+	m.dispatcher = appcore.NewDispatcher(appcore.DispatcherOptions{Approvals: broker})
+	ctx := bus.WithOrigin(t.Context(), bus.Origin{Channel: "cli", SessionKey: m.sessionKey, ChatID: "test"})
+	go broker.RequestApproval(ctx, shell.ApprovalRequest{Command: "make build"})
+	msg := <-sent
+	prompt := msg.Metadata[bus.OutboundMetadataApproval].(appcore.ApprovalPrompt)
+	_, watch := m.Update(approvalRequestMsg{sessionKey: m.sessionKey, prompt: prompt})
+	if watch == nil {
+		t.Fatal("TUI did not subscribe to approval expiry")
+	}
+	finished := make(chan tea.Msg, 1)
+	go func() { finished <- watch() }()
+	select {
+	case event := <-finished:
+		m.Update(event)
+	case <-time.After(time.Second):
+		t.Fatal("expiry never reached TUI")
+	}
+	if len(m.approvals) != 0 || strings.Contains(plainView(m.View().Content), "Allow this command?") {
+		t.Fatal("expired approval still captures input")
+	}
+}

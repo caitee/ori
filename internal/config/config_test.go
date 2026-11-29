@@ -167,10 +167,10 @@ func TestLoadRejectsUnsupportedExplicitFormat(t *testing.T) {
 }
 
 func TestChannelConfigPrecedesEnvironment(t *testing.T) {
-	t.Setenv("TELEGRAM_BOT_TOKEN", "from-env")
-	t.Setenv("DISCORD_BOT_TOKEN", "discord-env")
+	t.Setenv("DISCORD_BOT_TOKEN", "from-env")
+	t.Setenv("SLACK_BOT_TOKEN", "slack-env")
 	path := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(path, []byte(`{"channels":{"telegram":{"token":"from-file","allow_from":["alice"]}}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"channels":{"discord":{"token":"from-file","allow_from":["alice"]}}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := Load(path)
@@ -178,7 +178,7 @@ func TestChannelConfigPrecedesEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	effective := cfg.Channels.Resolved()
-	if effective.Telegram.Token != "from-file" || len(effective.Telegram.AllowFrom) != 1 || effective.Telegram.AllowFrom[0] != "alice" || effective.Discord.Token != "discord-env" || cfg.Channels.Discord.Token != "" {
+	if effective.Discord.Token != "from-file" || len(effective.Discord.AllowFrom) != 1 || effective.Discord.AllowFrom[0] != "alice" || effective.Slack.Token != "slack-env" || cfg.Channels.Slack.Token != "" {
 		t.Fatal("incorrect channel configuration precedence")
 	}
 }

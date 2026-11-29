@@ -16,11 +16,12 @@ import (
 type CronTool struct {
 	tool.Defaults
 	cronService *cron.CronService
+	account     func(string) string
 }
 
-func NewCronTool(cronService *cron.CronService) *CronTool {
+func NewCronTool(cronService *cron.CronService, account func(string) string) *CronTool {
 	return &CronTool{
-		cronService: cronService,
+		cronService: cronService, account: account,
 	}
 }
 
@@ -81,22 +82,29 @@ func (t *CronTool) Execute(ctx context.Context, _ string, params map[string]any,
 	if !ok || origin.Channel == "" || origin.ChatID == "" {
 		return nil, fmt.Errorf("cron requires an originating chat")
 	}
+	route := cron.CronPayload{Channel: origin.Channel, To: origin.ChatID, SessionKey: cmp.Or(origin.SessionKey, origin.Channel+":"+origin.ChatID)}
+	if origin.Channel != "cli" {
+		route.Account = t.account(origin.Channel)
+		if route.Account == "" {
+			return nil, fmt.Errorf("channel %q cannot deliver reminders", origin.Channel)
+		}
+	}
 	switch action {
 	case "add":
-		return t.addJob(origin, params)
+		return t.addJob(ctx, route, params)
 	case "list":
-		text, err := t.listJobs(origin)
+		text, err := t.listJobs(route)
 		if err != nil {
 			return nil, err
 		}
 		return tool.PlainTextResult(text), nil
 	case "remove":
-		return t.removeJob(origin, params)
+		return t.removeJob(ctx, route, params)
 	}
 	return nil, fmt.Errorf("unknown action: %s", action)
 }
 
-func (t *CronTool) addJob(origin bus.Origin, params map[string]any) (*tool.Result, error) {
+func (t *CronTool) addJob(ctx context.Context, route cron.CronPayload, params map[string]any) (*tool.Result, error) {
 	message, _ := params["message"].(string)
 	if message == "" {
 		return tool.PlainTextResult("Error: message is required for add"), nil
@@ -143,20 +151,16 @@ func (t *CronTool) addJob(origin bus.Origin, params map[string]any) (*tool.Resul
 		name = name[:30]
 	}
 
-	job, err := t.cronService.AddJob(
-		name,
-		schedule,
-		cron.CronPayload{Kind: "agent_turn", Message: message, Deliver: true, Channel: origin.Channel, To: origin.ChatID, SessionKey: origin.SessionKey},
-		deleteAfterRun,
-	)
+	route.Message = message
+	job, err := t.cronService.AddJob(ctx, name, schedule, route, deleteAfterRun)
 	if err != nil {
 		return nil, err
 	}
 	return tool.PlainTextResult(fmt.Sprintf("Created job '%s' (id: %s)", job.Name, job.ID)), nil
 }
 
-func (t *CronTool) listJobs(origin bus.Origin) (string, error) {
-	jobs, err := t.cronService.ListJobs(false)
+func (t *CronTool) listJobs(route cron.CronPayload) (string, error) {
+	jobs, err := t.cronService.ListJobs(true)
 	if err != nil {
 		return "", err
 	}
@@ -166,7 +170,7 @@ func (t *CronTool) listJobs(origin bus.Origin) (string, error) {
 
 	var lines []string
 	for _, j := range jobs {
-		if !belongsTo(j.Payload, origin) {
+		if (!j.Enabled && j.State.LastStatus != "failed") || !belongsTo(j.Payload, route) {
 			continue
 		}
 		timing := formatTiming(&j.Schedule)
@@ -174,12 +178,14 @@ func (t *CronTool) listJobs(origin bus.Origin) (string, error) {
 		if j.State.LastRunAtMs != nil {
 			lastDt := time.UnixMilli(*j.State.LastRunAtMs).UTC()
 			info := fmt.Sprintf("  Last run: %s — %s", lastDt.Format(time.RFC3339), j.State.LastStatus)
-			if j.State.LastError != "" {
+			if j.State.RetryAtMs == 0 && j.State.LastError != "" {
 				info += fmt.Sprintf(" (%s)", j.State.LastError)
 			}
 			parts = append(parts, info)
 		}
-		if j.State.NextRunAtMs != nil {
+		if j.State.RetryAtMs != 0 {
+			parts = append(parts, fmt.Sprintf("  Retry: %s (%s)", time.UnixMilli(j.State.RetryAtMs).UTC().Format(time.RFC3339), j.State.LastError))
+		} else if j.State.NextRunAtMs != nil {
 			nextDt := time.UnixMilli(*j.State.NextRunAtMs).UTC()
 			parts = append(parts, fmt.Sprintf("  Next run: %s", nextDt.Format(time.RFC3339)))
 		}
@@ -191,12 +197,12 @@ func (t *CronTool) listJobs(origin bus.Origin) (string, error) {
 	return "Scheduled jobs:\n" + strings.Join(lines, "\n"), nil
 }
 
-func (t *CronTool) removeJob(origin bus.Origin, params map[string]any) (*tool.Result, error) {
+func (t *CronTool) removeJob(ctx context.Context, route cron.CronPayload, params map[string]any) (*tool.Result, error) {
 	jobID, _ := params["job_id"].(string)
 	if jobID == "" {
 		return tool.PlainTextResult("Error: job_id is required for remove"), nil
 	}
-	removed, err := t.cronService.RemoveJob(jobID, func(p cron.CronPayload) bool { return belongsTo(p, origin) })
+	removed, err := t.cronService.RemoveJob(ctx, jobID, func(p cron.CronPayload) bool { return belongsTo(p, route) })
 	if err != nil {
 		return nil, err
 	}
@@ -234,6 +240,6 @@ func formatTiming(schedule *cron.CronSchedule) string {
 	return schedule.Kind
 }
 
-func belongsTo(p cron.CronPayload, o bus.Origin) bool {
-	return p.Channel == o.Channel && p.To == o.ChatID && cmp.Or(p.SessionKey, p.Channel+":"+p.To) == cmp.Or(o.SessionKey, o.Channel+":"+o.ChatID)
+func belongsTo(p, route cron.CronPayload) bool {
+	return p.Channel == route.Channel && p.Account == route.Account && p.To == route.To && cmp.Or(p.SessionKey, p.Channel+":"+p.To) == route.SessionKey
 }

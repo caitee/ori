@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 type Agent struct {
 	mu         sync.Mutex
 	state      *AgentState
-	listeners  map[int]func(Event)
+	listeners  []eventListener
 	nextListID int
 
 	steering *PendingMessageQueue
@@ -37,6 +38,11 @@ type Agent struct {
 
 	activeCancel context.CancelFunc
 	activeDone   chan struct{}
+}
+
+type eventListener struct {
+	id     int
+	notify func(Event)
 }
 
 // New builds an Agent from Options. StreamFn and ConvertToLLM are required.
@@ -60,7 +66,6 @@ func New(opts Options) (*Agent, error) {
 
 	a := &Agent{
 		state:             newState(opts),
-		listeners:         map[int]func(Event){},
 		steering:          newQueue(steeringMode),
 		followUp:          newQueue(followUpMode),
 		streamFn:          opts.StreamFn,
@@ -93,25 +98,26 @@ func (a *Agent) Subscribe(fn func(Event)) func() {
 	a.mu.Lock()
 	id := a.nextListID
 	a.nextListID++
-	a.listeners[id] = fn
+	a.listeners = append(a.listeners, eventListener{id: id, notify: fn})
 	a.mu.Unlock()
 
 	return func() {
 		a.mu.Lock()
-		delete(a.listeners, id)
+		i := slices.IndexFunc(a.listeners, func(l eventListener) bool { return l.id == id })
+		if i >= 0 {
+			// An in-flight emission may still be iterating the previous slice.
+			a.listeners = slices.Concat(a.listeners[:i], a.listeners[i+1:])
+		}
 		a.mu.Unlock()
 	}
 }
 
 func (a *Agent) emit(e Event) {
 	a.mu.Lock()
-	listeners := make([]func(Event), 0, len(a.listeners))
-	for _, fn := range a.listeners {
-		listeners = append(listeners, fn)
-	}
+	listeners := a.listeners
 	a.mu.Unlock()
-	for _, fn := range listeners {
-		fn(e)
+	for _, listener := range listeners {
+		listener.notify(e)
 	}
 	a.reduce(e)
 }

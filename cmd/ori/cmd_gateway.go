@@ -10,6 +10,7 @@ import (
 
 	"ori/internal/app"
 	"ori/internal/config"
+	"ori/internal/process"
 
 	"github.com/spf13/cobra"
 )
@@ -17,7 +18,7 @@ import (
 var gatewayCmd = &cobra.Command{
 	Use:   "gateway",
 	Short: "Start the ori gateway server",
-	Run:   runGateway,
+	RunE:  runGateway,
 }
 
 var (
@@ -34,8 +35,8 @@ func init() {
 	gatewayCmd.Flags().StringVarP(&gatewayConfigFlag, "config", "c", "", "Config file path")
 }
 
-func runGateway(cmd *cobra.Command, args []string) {
-	ctx, cancel := context.WithCancel(context.Background())
+func runGateway(cmd *cobra.Command, args []string) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
 	// Set log level
@@ -47,8 +48,7 @@ func runGateway(cmd *cobra.Command, args []string) {
 
 	cfg, err := config.Load(gatewayConfigFlag)
 	if err != nil {
-		slog.Error("failed to load config", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("load config: %w", err)
 	}
 
 	// Override port if specified
@@ -64,19 +64,8 @@ func runGateway(cmd *cobra.Command, args []string) {
 	// Create application
 	application, err := app.New(cfg)
 	if err != nil {
-		slog.Error("failed to create application", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("create application: %w", err)
 	}
-
-	// Handle shutdown
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		sig := <-sigCh
-		slog.Info("received signal, shutting down", "signal", sig)
-		application.Stop()
-		cancel()
-	}()
 
 	// Start application
 	gatewayAddr := fmt.Sprintf("%s:%d", cfg.Gateway.Host, cfg.Gateway.Port)
@@ -84,10 +73,25 @@ func runGateway(cmd *cobra.Command, args []string) {
 	fmt.Printf("%s Starting ori gateway v%s on port %d...\n", logo, version, cfg.Gateway.Port)
 
 	if err := application.Start(ctx); err != nil {
-		slog.Error("failed to start application", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("start application: %w", err)
 	}
 
-	<-ctx.Done()
+	return waitForGateway(ctx, application)
+}
+
+func waitForGateway(ctx context.Context, application *app.App) error {
+	select {
+	case <-application.Dispatcher.RestartRequested():
+		if err := application.Stop(); err != nil {
+			return err
+		}
+		return process.Restart()
+	case <-ctx.Done():
+		slog.Info("received signal, shutting down")
+	}
+	if err := application.Stop(); err != nil {
+		return err
+	}
 	slog.Info("gateway stopped")
+	return nil
 }

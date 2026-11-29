@@ -18,6 +18,8 @@ var (
 	approvalToolStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 )
 
+type approvalFinishedMsg struct{}
+
 type approvalRequestMsg struct {
 	sessionKey string
 	prompt     appcore.ApprovalPrompt

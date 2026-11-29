@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -18,30 +19,38 @@ import (
 
 // MCPManagerOptions configures MCPManager.
 type MCPManagerOptions struct {
-	Config        *MCPConfig
-	Cache         *MCPMetadataCache
-	CachePath     string
-	ClientFactory MCPClientFactory
-	Now           func() time.Time
+	Config             *MCPConfig
+	Cache              *MCPMetadataCache
+	CachePath          string
+	DirectToolRegistry tool.Registry
+	ClientFactory      MCPClientFactory
+	Now                func() time.Time
 }
 
 // MCPManager owns MCP sessions, metadata, cache refresh, and lifecycle.
 type MCPManager struct {
-	mu            sync.Mutex
-	config        *MCPConfig
-	cache         *MCPMetadataCache
-	cachePath     string
-	clientFactory MCPClientFactory
-	now           func() time.Time
-	sessions      map[string]*mcpSessionState
-	metadataHook  func()
+	mu                 sync.Mutex
+	config             *MCPConfig
+	cache              *MCPMetadataCache
+	cachePath          string
+	clientFactory      MCPClientFactory
+	now                func() time.Time
+	sessions           map[string]*mcpSessionState
+	directToolRegistry tool.Registry
+	closed             bool
+	connections        sync.WaitGroup
 }
 
 type mcpSessionState struct {
-	session      MCPClientSession
-	lastUsed     time.Time
-	failureUntil time.Time
-	lastError    string
+	active           int
+	refreshStarted   uint64
+	refreshPublished uint64
+	ready            chan struct{} // Non-nil while the first caller is connecting.
+	cancel           context.CancelFunc
+	session          MCPClientSession
+	lastUsed         time.Time
+	failureUntil     time.Time
+	lastError        string
 }
 
 // MCPServerStatus is a user-facing server status snapshot.
@@ -109,14 +118,17 @@ func NewMCPManager(opts MCPManagerOptions) *MCPManager {
 	if cachePath == "" {
 		cachePath = cfg.Settings.CachePath
 	}
-	return &MCPManager{
-		config:        cfg,
-		cache:         cache,
-		cachePath:     cachePath,
-		clientFactory: factory,
-		now:           now,
-		sessions:      map[string]*mcpSessionState{},
+	m := &MCPManager{
+		directToolRegistry: opts.DirectToolRegistry,
+		config:             cfg,
+		cache:              cache,
+		cachePath:          cachePath,
+		clientFactory:      factory,
+		now:                now,
+		sessions:           map[string]*mcpSessionState{},
 	}
+	m.publishDirectToolsLocked()
+	return m
 }
 
 // Start opens eager and keep-alive sessions.
@@ -138,43 +150,33 @@ func (m *MCPManager) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close closes all active sessions and saves cache metadata.
+// Close cancels pending connections, closes established sessions and waits for late dials.
 func (m *MCPManager) Close() error {
 	m.mu.Lock()
-	sessions := make([]MCPClientSession, 0, len(m.sessions))
+	m.closed = true
+	var sessions []MCPClientSession
 	for _, state := range m.sessions {
+		if state.cancel != nil {
+			state.cancel()
+		}
 		if state.session != nil {
 			sessions = append(sessions, state.session)
 		}
 	}
-	m.sessions = map[string]*mcpSessionState{}
-	cache := m.cache
-	cachePath := m.cachePath
+	clear(m.sessions)
 	m.mu.Unlock()
 
-	var firstErr error
+	var err error
 	for _, session := range sessions {
-		if err := session.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		err = errors.Join(err, session.Close())
 	}
-	if err := cache.Save(cachePath); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	return firstErr
+	m.connections.Wait()
+	return err
 }
 
 // Config returns the manager config.
 func (m *MCPManager) Config() *MCPConfig {
 	return m.config
-}
-
-// SetMetadataChangeHook installs a callback invoked after metadata refreshes
-// successfully. Hosts use it to update model-visible MCP direct tools.
-func (m *MCPManager) SetMetadataChangeHook(hook func()) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.metadataHook = hook
 }
 
 // Status returns status for all configured servers.
@@ -184,7 +186,7 @@ func (m *MCPManager) Status() []MCPServerStatus {
 	out := make([]MCPServerStatus, 0, len(m.config.Servers))
 	for _, server := range m.serverListLocked() {
 		state := m.sessions[server.Name]
-		meta := m.cache.Servers[server.Name]
+		meta, _ := m.visibleMetadataLocked(server.Name)
 		status := MCPServerStatus{
 			Name:      server.Name,
 			Enabled:   server.Enabled,
@@ -209,8 +211,7 @@ func (m *MCPManager) ServerCatalog() []MCPServerCatalogItem {
 	defer m.mu.Unlock()
 	out := make([]MCPServerCatalogItem, 0, len(m.config.Servers))
 	for _, server := range m.serverListLocked() {
-		meta, hasMeta := m.cache.Servers[server.Name]
-		validMeta := hasMeta && meta.ConfigHash == HashMCPServerConfig(server)
+		meta, validMeta := m.visibleMetadataLocked(server.Name)
 		item := MCPServerCatalogItem{
 			Name:         server.Name,
 			DisplayName:  server.Name,
@@ -244,44 +245,99 @@ func (m *MCPManager) SetServerEnabled(ctx context.Context, name string, enabled 
 		m.mu.Unlock()
 		return fmt.Errorf("MCP server not found: %s", name)
 	}
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("MCP manager is closed")
+	}
 	server.Enabled = enabled
 	server.EnabledSet = true
 	m.config.Servers[name] = server
-	state := m.sessions[name]
-	if enabled || state == nil || state.session == nil {
-		m.mu.Unlock()
-		return nil
+	var session MCPClientSession
+	if state := m.sessions[name]; !enabled && state != nil {
+		delete(m.sessions, name)
+		if state.cancel != nil {
+			state.cancel()
+		}
+		session = state.session
 	}
-	session := state.session
-	state.session = nil
-	state.lastUsed = time.Time{}
+	m.publishDirectToolsLocked()
 	m.mu.Unlock()
-	return session.Close()
+	if session != nil {
+		return session.Close()
+	}
+	return nil
 }
 
 // ConnectServer opens a session and refreshes metadata.
 func (m *MCPManager) ConnectServer(ctx context.Context, name string) error {
-	session, cfg, err := m.ensureSession(ctx, name)
+	state, cfg, err := m.acquireSession(ctx, name)
 	if err != nil {
 		return err
 	}
-	meta, err := collectMCPMetadata(ctx, session, cfg)
+	defer m.releaseSession(state)
+	m.mu.Lock()
+	state.refreshStarted++
+	sequence := state.refreshStarted
+	startedAt := time.Now()
+	m.mu.Unlock()
+	listCtx, cancel := context.WithTimeout(ctx, toolTimeout(cfg))
+	defer cancel()
+	meta, err := collectMCPMetadata(listCtx, state.session, cfg)
+	meta.UpdatedAt = startedAt
 	if err != nil {
 		return err
+	}
+	var disk *MCPMetadataCache
+	if m.cachePath != "" {
+		lock, err := lockCache(ctx, m.cachePath)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		disk, err = LoadMCPMetadataCache(m.cachePath)
+		if err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
-	m.cache.Servers[name] = meta
-	cache := m.cache
-	cachePath := m.cachePath
-	hook := m.metadataHook
-	m.mu.Unlock()
-	if err := cache.Save(cachePath); err != nil {
-		return err
+	defer m.mu.Unlock()
+	if m.sessions[name] != state {
+		return fmt.Errorf("MCP connection changed during metadata refresh: %s", name)
 	}
-	if hook != nil {
-		hook()
+	if sequence < state.refreshPublished {
+		return nil
 	}
+	if disk != nil {
+		// Other processes share the cache file but have independent sessions.
+		cached, ok := disk.Servers[name]
+		if ok && cached.ConfigHash == meta.ConfigHash && cached.UpdatedAt.After(meta.UpdatedAt) {
+			meta = cached
+		} else {
+			disk.Servers[name] = meta
+			if err := disk.Save(m.cachePath); err != nil {
+				return err
+			}
+		}
+	}
+	next := &MCPMetadataCache{Version: mcpCacheVersion, Servers: maps.Clone(m.cache.Servers)}
+	next.Servers[name] = meta
+	state.refreshPublished = sequence
+	m.cache = next
+	m.publishDirectToolsLocked()
 	return nil
+}
+
+// visibleMetadataLocked limits the shared disk catalog to this manager's active configuration.
+func (m *MCPManager) visibleMetadataLocked(name string) (MCPServerMetadata, bool) {
+	cfg, ok := m.config.Servers[name]
+	if !ok || !cfg.Enabled {
+		return MCPServerMetadata{}, false
+	}
+	meta, ok := m.cache.Servers[name]
+	if !ok || meta.ConfigHash != HashMCPServerConfig(cfg) {
+		return MCPServerMetadata{}, false
+	}
+	return meta, true
 }
 
 // ListTools returns tools for one server or all servers.
@@ -292,8 +348,12 @@ func (m *MCPManager) ListTools(ctx context.Context, serverName string) ([]MCPToo
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []MCPToolMeta
-	for name, meta := range m.cache.Servers {
+	for name := range m.config.Servers {
 		if serverName != "" && name != serverName {
+			continue
+		}
+		meta, ok := m.visibleMetadataLocked(name)
+		if !ok {
 			continue
 		}
 		for _, tool := range meta.Tools {
@@ -318,8 +378,12 @@ func (m *MCPManager) ListResources(ctx context.Context, serverName string) ([]MC
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []MCPResourceMeta
-	for name, meta := range m.cache.Servers {
+	for name := range m.config.Servers {
 		if serverName != "" && name != serverName {
+			continue
+		}
+		meta, ok := m.visibleMetadataLocked(name)
+		if !ok {
 			continue
 		}
 		for _, item := range meta.Resources {
@@ -338,8 +402,12 @@ func (m *MCPManager) ListPrompts(ctx context.Context, serverName string) ([]MCPP
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []MCPPromptMeta
-	for name, meta := range m.cache.Servers {
+	for name := range m.config.Servers {
 		if serverName != "" && name != serverName {
+			continue
+		}
+		meta, ok := m.visibleMetadataLocked(name)
+		if !ok {
 			continue
 		}
 		for _, item := range meta.Prompts {
@@ -421,13 +489,14 @@ func (m *MCPManager) CallTool(ctx context.Context, serverName, toolName string, 
 		return MCPCallResult{}, orierrors.New(orierrors.CategoryTool, orierrors.SeverityError, orierrors.CodeToolNotAllowed,
 			fmt.Sprintf("MCP tool %s/%s is not enabled for calls", serverName, toolName))
 	}
-	session, server, err := m.ensureSession(ctx, serverName)
+	state, server, err := m.acquireSession(ctx, serverName)
 	if err != nil {
 		return MCPCallResult{}, err
 	}
+	defer m.releaseSession(state)
 	ctx, cancel := context.WithTimeout(ctx, toolTimeout(server))
 	defer cancel()
-	result, err := session.CallTool(ctx, toolName, args)
+	result, err := state.session.CallTool(ctx, toolName, args)
 	if err != nil {
 		return MCPCallResult{}, err
 	}
@@ -442,13 +511,14 @@ func (m *MCPManager) ReadResource(ctx context.Context, serverName, uri string) (
 	if serverName == "" || uri == "" {
 		return MCPCallResult{}, fmt.Errorf("server and uri are required")
 	}
-	session, server, err := m.ensureSession(ctx, serverName)
+	state, server, err := m.acquireSession(ctx, serverName)
 	if err != nil {
 		return MCPCallResult{}, err
 	}
+	defer m.releaseSession(state)
 	ctx, cancel := context.WithTimeout(ctx, toolTimeout(server))
 	defer cancel()
-	return session.ReadResource(ctx, uri)
+	return state.session.ReadResource(ctx, uri)
 }
 
 // GetPrompt fetches a rendered prompt.
@@ -456,19 +526,22 @@ func (m *MCPManager) GetPrompt(ctx context.Context, serverName, name string, arg
 	if serverName == "" || name == "" {
 		return MCPCallResult{}, fmt.Errorf("server and name are required")
 	}
-	session, server, err := m.ensureSession(ctx, serverName)
+	state, server, err := m.acquireSession(ctx, serverName)
 	if err != nil {
 		return MCPCallResult{}, err
 	}
+	defer m.releaseSession(state)
 	ctx, cancel := context.WithTimeout(ctx, toolTimeout(server))
 	defer cancel()
-	return session.GetPrompt(ctx, name, args)
+	return state.session.GetPrompt(ctx, name, args)
 }
 
-// DirectTools builds direct AgentTool wrappers from valid cached metadata.
-func (m *MCPManager) DirectTools() []tool.AgentTool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// Called with the manager lock (or during construction), so a stale registry
+// snapshot cannot replace a newer one after a concurrent refresh or toggle.
+func (m *MCPManager) publishDirectToolsLocked() {
+	if m.directToolRegistry == nil {
+		return
+	}
 	used := map[string]bool{}
 	var out []tool.AgentTool
 	for _, server := range m.serverListLocked() {
@@ -495,7 +568,7 @@ func (m *MCPManager) DirectTools() []tool.AgentTool {
 			out = append(out, newMCPDirectToolWithPurpose(m, name, server.Name, remoteTool, mcpServerPurpose(server, meta)))
 		}
 	}
-	return out
+	m.directToolRegistry.ReplaceMatching(isMCPDirectTool, out)
 }
 
 // RelevantDirectTools builds direct wrappers for cached MCP tools relevant to
@@ -599,56 +672,114 @@ func (m *MCPManager) ensureMetadata(ctx context.Context, serverName string) erro
 	return nil
 }
 
-func (m *MCPManager) ensureSession(ctx context.Context, name string) (MCPClientSession, MCPServerConfig, error) {
-	m.closeIdle()
-	m.mu.Lock()
-	server, ok := m.config.Servers[name]
-	if !ok {
-		m.mu.Unlock()
-		return nil, MCPServerConfig{}, fmt.Errorf("MCP server not found: %s", name)
-	}
-	if !server.Enabled {
-		m.mu.Unlock()
-		return nil, MCPServerConfig{}, fmt.Errorf("MCP server disabled: %s", name)
-	}
-	state := m.sessions[name]
-	now := m.now()
-	if state != nil && !state.failureUntil.IsZero() && now.Before(state.failureUntil) {
-		err := state.lastError
-		m.mu.Unlock()
-		return nil, server, fmt.Errorf("MCP server %s is in backoff: %s", name, err)
-	}
-	if state != nil && state.session != nil {
-		state.lastUsed = now
-		session := state.session
-		m.mu.Unlock()
-		return session, server, nil
-	}
-	m.mu.Unlock()
-
-	session, err := m.clientFactory.Connect(ctx, server)
+func (m *MCPManager) acquireSession(ctx context.Context, name string) (*mcpSessionState, MCPServerConfig, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	state = m.sessions[name]
-	if state == nil {
-		state = &mcpSessionState{}
+	m.closeIdleLocked()
+	for {
+		server, ok := m.config.Servers[name]
+		if err := ctx.Err(); err != nil {
+			return nil, server, err
+		}
+		if m.closed {
+			return nil, server, errors.New("MCP manager is closed")
+		}
+		if !ok {
+			return nil, server, fmt.Errorf("MCP server not found: %s", name)
+		}
+		if !server.Enabled {
+			return nil, server, fmt.Errorf("MCP server disabled: %s", name)
+		}
+		state := m.sessions[name]
+		now := m.now()
+		if state != nil {
+			if state.ready != nil {
+				ready := state.ready
+				m.mu.Unlock()
+				select {
+				case <-ready:
+				case <-ctx.Done():
+				}
+				m.mu.Lock()
+				continue
+			}
+			if now.Before(state.failureUntil) {
+				return nil, server, fmt.Errorf("MCP server %s is in backoff: %s", name, state.lastError)
+			}
+			if state.session != nil {
+				state.active++
+				return state, server, nil
+			}
+		}
+
+		// SSE transports keep their opening HTTP request for the life of the
+		// session. Cancellation follows this caller only during the handshake.
+		dialCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		stop := context.AfterFunc(ctx, cancel)
+		state = &mcpSessionState{ready: make(chan struct{}), cancel: cancel}
 		m.sessions[name] = state
+		m.connections.Add(1)
+		defer m.connections.Done()
+		m.mu.Unlock()
+		session, err := m.clientFactory.Connect(dialCtx, server)
+		stop()
+		m.mu.Lock()
+		close(state.ready)
+		state.ready = nil
+		if m.sessions[name] != state || ctx.Err() != nil {
+			cancel()
+			if m.sessions[name] == state {
+				delete(m.sessions, name)
+			}
+			if session != nil {
+				m.mu.Unlock()
+				err = errors.Join(err, session.Close())
+				m.mu.Lock()
+			}
+			return nil, server, errors.Join(fmt.Errorf("MCP connection cancelled: %s", name), ctx.Err(), err)
+		}
+		if err != nil {
+			cancel()
+			state.cancel = nil
+			state.failureUntil = m.now().Add(m.config.Settings.FailureBackoff)
+			state.lastError = err.Error()
+			return nil, server, err
+		}
+		state.session = session
+		state.active = 1
+		if watcher, ok := session.(interface{ Wait() error }); ok {
+			m.connections.Add(1)
+			go m.watchSession(name, state, watcher)
+		}
+		return state, server, nil
 	}
-	if err != nil {
-		state.failureUntil = m.now().Add(m.config.Settings.FailureBackoff)
-		state.lastError = err.Error()
-		return nil, server, err
-	}
-	state.session = session
-	state.lastUsed = m.now()
-	state.failureUntil = time.Time{}
-	state.lastError = ""
-	return session, server, nil
 }
 
-func (m *MCPManager) closeIdle() {
+// SDK sessions can close remotely while the manager is idle.
+func (m *MCPManager) watchSession(name string, state *mcpSessionState, watcher interface{ Wait() error }) {
+	defer m.connections.Done()
+	_ = watcher.Wait()
+	m.mu.Lock()
+	if m.sessions[name] != state {
+		m.mu.Unlock()
+		return // The caller that detached it owns Close.
+	}
+	delete(m.sessions, name)
+	state.cancel()
+	m.mu.Unlock()
+	_ = state.session.Close()
+}
+
+func (m *MCPManager) releaseSession(state *mcpSessionState) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	state.active--
+	if state.active == 0 {
+		state.lastUsed = m.now()
+	}
+}
+
+func (m *MCPManager) closeIdleLocked() {
 	if m.config.Settings.IdleTimeout <= 0 {
 		return
 	}
@@ -658,11 +789,12 @@ func (m *MCPManager) closeIdle() {
 		if server.Lifecycle == MCPLifecycleKeepAlive {
 			continue
 		}
-		if state.session == nil || state.lastUsed.IsZero() || now.Sub(state.lastUsed) < m.config.Settings.IdleTimeout {
+		if state.active != 0 || state.session == nil || state.lastUsed.IsZero() || now.Sub(state.lastUsed) < m.config.Settings.IdleTimeout {
 			continue
 		}
+		state.cancel()
 		_ = state.session.Close()
-		state.session = nil
+		delete(m.sessions, name)
 	}
 }
 
@@ -738,7 +870,6 @@ var mcpSearchStopWords = map[string]bool{
 func collectMCPMetadata(ctx context.Context, session MCPClientSession, server MCPServerConfig) (MCPServerMetadata, error) {
 	meta := MCPServerMetadata{
 		ConfigHash:   HashMCPServerConfig(server),
-		UpdatedAt:    time.Now(),
 		DisplayName:  strings.TrimSpace(session.ServerDisplayName()),
 		Instructions: strings.TrimSpace(session.ServerInstructions()),
 	}

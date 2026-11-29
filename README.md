@@ -4,7 +4,7 @@ A lightweight personal AI assistant framework rewritten in Go, inspired by the o
 
 ## Features
 
-- **Message delivery**: The CLI uses a local output queue. Telegram and Discord support outbound messages. The other channel adapters are scaffolding.
+- **Message delivery**: The CLI uses a local output queue. Discord supports outbound messages. The other channel adapters are scaffolding.
 - **Multiple LLM Providers**: OpenAI, OpenRouter, Anthropic and named gateway connections
 - **Tool System**: Extensible tool registry with built-in tools (shell, filesystem, web, message, cron, spawn, MCP)
 - **Session Management**: JSONL-based persistent session storage
@@ -26,7 +26,7 @@ ori-go/
 │   ├── tool/            # AgentTool interface + schema + registry
 │   ├── app/             # Dispatcher, subagents, event translation
 │   ├── bus/             # Inbound/outbound message bus
-│   ├── channels/        # Telegram/Discord/Slack/... adapters
+│   ├── channels/        # Discord/Slack/... adapters
 │   ├── tools/           # Stock AgentTool implementations
 │   ├── session/         # JSONL session store
 │   ├── cron/            # Cron service (injects via Dispatcher)
@@ -101,9 +101,7 @@ command and checks every program it runs, including commands after `;`, `&&` or
 - `tools.exec.deny` lists commands that never run. The second word of a rule
   is compared with the subcommand, so `"git push"` blocks `git -C repo push`
   but not `git commit -m push`.
-- Ori asks before running anything else. Answer in the terminal, or reply
-  `/allow`, `/allow session` or `/deny` in a chat channel. `/allow session`
-  allows the same command, such as `make build`, for the rest of the conversation.
+- Ori asks before running anything else. Answer in the terminal. You can approve a command once or allow it for the rest of the conversation. The built-in Discord adapter sends messages and cannot receive approval replies.
   Unanswered requests are denied after 10 minutes.
 - Ori asks every time before high-risk commands, such as recursive deletes,
   `sudo`, forced pushes, `git reset --hard` or piping a download into a shell,
@@ -213,7 +211,7 @@ frontmatter names in `skills.disabled` in `config.json`, for example
 
 ### Chat channels
 
-Set `channels.telegram.token` or `channels.discord.token` in your configuration to enable the corresponding adapter. The existing `TELEGRAM_BOT_TOKEN` and `DISCORD_BOT_TOKEN` environment variables serve as fallbacks. Telegram also accepts `channels.telegram.allow_from` for inbound access control.
+Set `channels.discord.token` in your configuration or use the `DISCORD_BOT_TOKEN` environment variable to enable Discord.
 
 ### MCP Servers
 

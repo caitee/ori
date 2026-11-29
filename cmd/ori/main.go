@@ -10,9 +10,10 @@ import (
 )
 
 var rootCmd = &cobra.Command{
-	Use:   "ori",
-	Short: "Ori AI Assistant",
-	Long:  fmt.Sprintf("%s ori - Personal AI Assistant", logo),
+	Use:          "ori",
+	SilenceUsage: true,
+	Short:        "Ori AI Assistant",
+	Long:         fmt.Sprintf("%s ori - Personal AI Assistant", logo),
 }
 
 var versionCmd = &cobra.Command{
@@ -24,6 +25,9 @@ var versionCmd = &cobra.Command{
 }
 
 func init() {
+	rootCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		return fmt.Errorf("%w\n\n%s", err, cmd.UsageString())
+	})
 	rootCmd.AddCommand(onboardCmd)
 	rootCmd.AddCommand(agentCmd)
 	rootCmd.AddCommand(gatewayCmd)
@@ -40,7 +44,6 @@ func main() {
 	})))
 
 	if err := rootCmd.ExecuteContext(context.Background()); err != nil {
-		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }

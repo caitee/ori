@@ -16,7 +16,6 @@ import (
 	"ori/internal/llm"
 	"ori/internal/session"
 	"ori/internal/skills"
-	"ori/internal/tool"
 	"ori/internal/tool/mcp"
 )
 
@@ -40,7 +39,6 @@ type ManagementService struct {
 	skillLoader     *skills.SkillLoader
 	sessionStore    session.SessionStore
 	mcpManager      *mcp.MCPManager
-	toolRegistry    tool.Registry
 	configMu        sync.Mutex
 	prepareHotApply func(config.AgentDefaults) (func(), error)
 }
@@ -53,7 +51,6 @@ type ManagementOptions struct {
 	SkillLoader  *skills.SkillLoader
 	SessionStore session.SessionStore
 	MCPManager   *mcp.MCPManager
-	ToolRegistry tool.Registry
 	// PrepareHotApply validates a candidate and returns the action to run after a successful save.
 	PrepareHotApply func(config.AgentDefaults) (func(), error)
 }
@@ -136,20 +133,15 @@ func NewManagementService(opts ManagementOptions) *ManagementService {
 	if mcpPath == "" && home != "" {
 		mcpPath = config.DefaultMCPConfigPath(home)
 	}
-	s := &ManagementService{
+	return &ManagementService{
 		cfg:             cfg,
 		configPath:      configPath,
 		mcpPath:         mcpPath,
 		skillLoader:     opts.SkillLoader,
 		sessionStore:    opts.SessionStore,
 		mcpManager:      opts.MCPManager,
-		toolRegistry:    opts.ToolRegistry,
 		prepareHotApply: opts.PrepareHotApply,
 	}
-	if s.mcpManager != nil && s.toolRegistry != nil {
-		s.mcpManager.SetMetadataChangeHook(s.refreshMCPDirectTools)
-	}
-	return s
 }
 
 // Sessions returns persisted conversation sessions for management surfaces.
@@ -259,7 +251,6 @@ func (s *ManagementService) ToggleMCPServer(ctx context.Context, name string) (b
 			return false, err
 		}
 	}
-	defer s.refreshMCPDirectTools()
 	if err := s.mcpManager.SetServerEnabled(ctx, name, next); err != nil {
 		return false, err
 	}
@@ -272,29 +263,7 @@ func (s *ManagementService) RefreshMCPServer(ctx context.Context, name string) e
 	if s == nil || s.mcpManager == nil {
 		return fmt.Errorf("MCP manager is not available")
 	}
-	if err := s.mcpManager.ConnectServer(ctx, name); err != nil {
-		return err
-	}
-	s.refreshMCPDirectTools()
-	return nil
-}
-
-func (s *ManagementService) refreshMCPDirectTools() {
-	refreshMCPDirectTools(s.toolRegistry, s.mcpManager)
-}
-
-func refreshMCPDirectTools(reg tool.Registry, manager *mcp.MCPManager) {
-	if reg == nil || manager == nil {
-		return
-	}
-	for _, t := range reg.All() {
-		if mcp.IsMCPDirectTool(t) {
-			reg.Unregister(t.Name())
-		}
-	}
-	for _, t := range manager.DirectTools() {
-		reg.Register(t)
-	}
+	return s.mcpManager.ConnectServer(ctx, name)
 }
 
 // Skills returns all discoverable skills, including disabled ones.

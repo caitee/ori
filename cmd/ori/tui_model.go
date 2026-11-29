@@ -27,6 +27,7 @@ type interactiveModel struct {
 	banner     string
 
 	waiting          bool
+	setCLIRoute      func(string, string)
 	quitting         bool
 	done             chan struct{}
 	mu               sync.Mutex
@@ -120,6 +121,7 @@ type submittedPrompt struct {
 }
 
 type responseMsg struct {
+	receipt            *bus.DeliveryReceipt
 	chatID, sessionKey string
 	submittedAt        time.Time
 	stopReason         llm.StopReason
@@ -217,13 +219,16 @@ func (m *interactiveModel) pump() {
 			if m.program != nil {
 				reason, _ := resp.Metadata["stop_reason"].(string)
 				submitted, _ := resp.Metadata[bus.OutboundMetadataPromptTime].(time.Time)
-				m.program.Send(responseMsg{stopReason: llm.StopReason(reason), submittedAt: submitted,
+				m.program.Send(responseMsg{receipt: resp.Receipt, stopReason: llm.StopReason(reason), submittedAt: submitted,
 					chatID: resp.ChatID, sessionKey: resp.SessionKey, toolMessage: resp.Metadata[bus.OutboundMetadataToolMessage] == true,
 					content:         resp.Content,
 					reasoning:       resp.Reasoning,
 					agentEventFinal: outboundFromAgentEventFinal(resp),
 				})
 			}
+		case <-m.dispatcher.RestartRequested():
+			m.program.Send(tea.Quit())
+			return
 		case <-m.done:
 			return
 		}
@@ -237,6 +242,10 @@ func (m *interactiveModel) Init() tea.Cmd {
 
 // shutdown releases the runtime subscription. Called on quit.
 func (m *interactiveModel) shutdown() {
+	if m.setCLIRoute != nil {
+		m.setCLIRoute("", "")
+		m.setCLIRoute = nil
+	}
 	if m.unsubRuntime != nil {
 		m.unsubRuntime()
 		m.unsubRuntime = nil

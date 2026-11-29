@@ -26,6 +26,8 @@ func (m InboundMessage) EffectiveSessionKey() string {
 
 // OutboundMessage represents a message to send to a chat channel
 type OutboundMessage struct {
+	// Receipt is set for messages that require confirmation from the local conversation.
+	Receipt    *DeliveryReceipt `json:"-"`
 	SessionKey string
 	Channel    string
 	ChatID     string

@@ -183,7 +183,7 @@ func (r transcriptRenderer) renderAssistantBlock(asst *assistantBlock, ctx rende
 		writePiece(rendered)
 	}
 	if !renderedText && asst.finalText != "" {
-		writePiece(renderMarkdownForWidth(asst.finalText, ctx.width))
+		writePiece(renderAssistantText(asst.finalText, ctx.width))
 	}
 	if asst.keepTiming() {
 		b.WriteString("\n")
@@ -217,7 +217,7 @@ func (r transcriptRenderer) renderSegment(seg assistantSegment, ctx renderContex
 		if seg.text == nil || seg.text.text == "" {
 			return ""
 		}
-		return renderMarkdownForWidth(seg.text.text, ctx.width)
+		return renderAssistantText(seg.text.text, ctx.width)
 	case segmentKindTool:
 		return r.renderToolSegment(seg.tool, ctx)
 	default:
@@ -409,6 +409,13 @@ func renderReasoningSummaryHeaderForWidth(lineCount, width int) string {
 	return reasoningHeaderStyle.Render(fitLine(fmt.Sprintf("thinking · %d lines summarized", lineCount), width))
 }
 
+func renderAssistantText(text string, width int) string {
+	if !agentMarkdownFlag {
+		return wrapPlainText(text, width)
+	}
+	return renderMarkdownForWidth(text, width)
+}
+
 func renderMarkdownForWidth(content string, width int) string {
 	if content == "" {
 		return ""
@@ -429,6 +436,9 @@ func renderMarkdownForWidth(content string, width int) string {
 }
 
 func renderReasoningMarkdownForWidth(content string, width int) string {
+	if !agentMarkdownFlag {
+		return reasoningStyle.Render(wrapPlainText(content, width))
+	}
 	if content == "" {
 		return ""
 	}

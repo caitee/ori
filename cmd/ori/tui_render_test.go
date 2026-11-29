@@ -1721,11 +1721,38 @@ func TestRunningToolDoesNotReuseGlobalSpinnerFrame(t *testing.T) {
 	if toolLine == "" {
 		t.Fatalf("expected tool line in view, got:\n%s", view)
 	}
-	if strings.Contains(toolLine, spinnerFrames[m.spinnerIdx]) {
-		t.Fatalf("expected running tool line not to reuse global spinner frame %q, got %q", spinnerFrames[m.spinnerIdx], toolLine)
+	mark := spinnerFrames[m.spinnerIdx]
+	if strings.Contains(toolLine, mark) {
+		t.Fatalf("expected running tool line not to reuse global spinner frame %q, got %q", mark, toolLine)
 	}
-	if !strings.Contains(view, spinnerFrames[m.spinnerIdx]+" Reading") {
+	if !strings.Contains(view, mark+" Reading") {
 		t.Fatalf("expected bottom status to keep global spinner, got:\n%s", view)
+	}
+}
+
+func TestThinkingSpinnerRotatesInOneCell(t *testing.T) {
+	m := newTestModel()
+	m.waiting = true
+	m.initTranscriptViewport(80, 5)
+	m.Update(runtimeEventMsg{runtime.Event{Kind: runtime.EventTurnStart, Timestamp: time.Now()}})
+	for _, glyph := range "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" {
+		if frame := spinnerFrames[m.spinnerIdx]; lipgloss.Width(frame) != 1 {
+			t.Fatalf("thinking indicator %q should occupy one cell", frame)
+		}
+		out := plainView(m.View().Content)
+		if !strings.Contains(out, "\n"+string(glyph)+" thinking · ") {
+			t.Fatalf("expected thinking indicator %q at start of line, got:\n%s", glyph, out)
+		}
+		m.Update(spinnerTickMsg{})
+	}
+	if m.spinnerIdx != 0 {
+		t.Fatal("thinking spinner did not return to its first frame")
+	}
+	for _, width := range []int{8, 14, 21, 33} {
+		line := plainView(m.statusLine(m.transcript.activeAssistant(), 83*time.Second, width))
+		if lipgloss.Width(line) > width || !strings.Contains(line, "thinking") {
+			t.Errorf("thinking status at width %d: %q", width, line)
+		}
 	}
 }
 

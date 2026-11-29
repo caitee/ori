@@ -19,6 +19,8 @@ const DefaultApprovalTimeout = 10 * time.Minute
 // bus.OutboundMetadataApproval. Interactive clients render it and answer with
 // CommandApprovals.Resolve; chat channels show the message text instead.
 type ApprovalPrompt struct {
+	// Done closes when this request expires, is cancelled, or has been answered.
+	Done    <-chan struct{} `json:"-"`
 	ID      string
 	Command string
 	Reasons []string
@@ -70,8 +72,10 @@ func (c *CommandApprovals) RequestApproval(ctx context.Context, req shell.Approv
 	}
 	c.mu.Lock()
 	c.nextID++
+	done := make(chan struct{})
+	defer close(done)
 	p := &pendingApproval{
-		prompt: ApprovalPrompt{ID: fmt.Sprintf("approval-%d", c.nextID), Command: req.Command, Reasons: req.Reasons},
+		prompt: ApprovalPrompt{Done: done, ID: fmt.Sprintf("approval-%d", c.nextID), Command: req.Command, Reasons: req.Reasons},
 		origin: origin,
 		rules:  req.Rules,
 		answer: make(chan shell.ApprovalDecision, 1),

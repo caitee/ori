@@ -58,6 +58,14 @@ func (m *Manager) Get(name string) Channel {
 	return m.channels[name]
 }
 
+// ReminderAccount identifies the configured account capable of delivering reminders.
+func (m *Manager) ReminderAccount(channel string) string {
+	if adapter, ok := m.Get(channel).(interface{ ReminderAccount() string }); ok {
+		return adapter.ReminderAccount()
+	}
+	return ""
+}
+
 func (m *Manager) List() []Channel {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -92,7 +100,6 @@ type Setup struct {
 func Setups(settings config.ChannelsConfig, b bus.MessageBus) []Setup {
 	cfg := settings.Resolved()
 	return []Setup{
-		{NewTelegramChannel(cfg.Telegram, b), cfg.Telegram.Token != ""},
 		{NewDiscordChannel(cfg.Discord, b), cfg.Discord.Token != ""},
 		{NewSlackChannel(cfg.Slack, b), cfg.Slack.Token != ""},
 		{NewFeishuChannel(cfg.Feishu, b), cfg.Feishu.AppID != ""},

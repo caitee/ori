@@ -3,11 +3,14 @@ package app
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"ori/internal/bus"
@@ -50,6 +53,7 @@ type App struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	dispatcherDone chan struct{}
+	cliRoute       atomic.Pointer[bus.Origin]
 }
 
 // New constructs the configured registries, tools and channel adapters.
@@ -71,18 +75,6 @@ func New(cfg *config.Config) (*App, error) {
 	}
 
 	cronJobsFile := filepath.Join(workspace, "data", "cron", "jobs.json")
-	cronService := cron.NewCronService(cronJobsFile, func(ctx context.Context, job *cron.CronJob) error {
-		slog.Info("cron job executing", "name", job.Name)
-		msg := bus.InboundMessage{
-			Channel:    job.Payload.Channel,
-			ChatID:     job.Payload.To,
-			Content:    job.Payload.Message,
-			SessionKey: cmp.Or(job.Payload.SessionKey, fmt.Sprintf("%s:%s", job.Payload.Channel, job.Payload.To)),
-			Background: true,
-		}
-		return messageBus.SendInbound(ctx, msg)
-	})
-
 	a := &App{
 		Config:         cfg,
 		Bus:            messageBus,
@@ -91,10 +83,11 @@ func New(cfg *config.Config) (*App, error) {
 		ToolRegistry:   tool.NewRegistry(),
 		LLMRegistry:    llm.NewRegistry(),
 		ChannelManager: channels.NewManager(messageBus),
-		CronService:    cronService,
 		ctx:            ctx,
 		cancel:         cancel,
 	}
+	a.CronService = cron.NewCronService(cronJobsFile, a.canDeliverReminder, a.prepareReminder, a.deliverReminder)
+
 	a.SkillLoader.SetDisabled(cfg.Skills.Disabled)
 	a.Approvals = NewCommandApprovals(a.deliverReply, DefaultApprovalTimeout)
 
@@ -104,6 +97,80 @@ func New(cfg *config.Config) (*App, error) {
 		return nil, err
 	}
 	return a, nil
+}
+
+func (a *App) prepareReminder(ctx context.Context, job *cron.CronJob) (string, error) {
+	p := job.Payload
+	msg := bus.InboundMessage{Channel: p.Channel, ChatID: p.To, Content: p.Message, SessionKey: p.SessionKey, Background: true}
+	msg.SessionKey = msg.EffectiveSessionKey()
+	d := a.Dispatcher
+	run, err := d.reserveRun(ctx, msg.SessionKey, false)
+	if err != nil {
+		return "", err
+	}
+	defer d.finishRun(msg.SessionKey, run)
+	unlock, err := d.sessionStore.LockTurn(run.ctx, msg.SessionKey)
+	if err != nil {
+		if errors.Is(context.Cause(run.ctx), errSessionStopped) {
+			return "", cron.ErrStopped
+		}
+		return "", err
+	}
+	defer unlock()
+	// A reminder can be deleted or lose its route while the foreground turn is running.
+	if err := a.CronService.CheckPending(job); err != nil {
+		return "", err
+	}
+	checkpoint := sync.OnceValue(func() error {
+		return a.CronService.SaveReply(run.ctx, job, p.Message+"\n\nThe scheduled task did not finish reporting its result. Check the conversation before repeating it.")
+	})
+	out, err := d.runLockedTurn(run, msg, &reminderTurn{
+		occurrence: fmt.Sprintf("%s:%d", job.ID, *job.State.NextRunAtMs),
+		checkpoint: checkpoint,
+	})
+	if errors.Is(context.Cause(run.ctx), errSessionStopped) {
+		return "", cron.ErrStopped
+	}
+	if err != nil {
+		return "", err
+	}
+	if out == nil || out.Content == "" {
+		return p.Message, nil
+	}
+	return out.Content, nil
+}
+
+func (a *App) deliverReminder(ctx context.Context, job *cron.CronJob) error {
+	p := job.Payload
+	out := bus.OutboundMessage{Channel: p.Channel, ChatID: p.To, SessionKey: cmp.Or(p.SessionKey, p.Channel+":"+p.To), Content: job.State.DeliveryText}
+	if !a.canDeliverReminder(p) {
+		return fmt.Errorf("target conversation is no longer available")
+	}
+	if p.Channel != "cli" {
+		return a.ChannelManager.Send(ctx, out)
+	}
+	out.Receipt = bus.NewDeliveryReceipt()
+	if err := a.Bus.SendOutbound(ctx, out); err != nil {
+		return err
+	}
+	return out.Receipt.Wait(ctx)
+}
+
+// SetCLIRoute identifies the interactive session currently reading local reminders.
+func (a *App) SetCLIRoute(sessionKey, chatID string) {
+	if sessionKey == "" {
+		a.cliRoute.Store(nil)
+		return
+	}
+	a.cliRoute.Store(&bus.Origin{SessionKey: sessionKey, ChatID: chatID})
+}
+
+func (a *App) canDeliverReminder(p cron.CronPayload) bool {
+	if p.Channel == "cli" {
+		route := a.cliRoute.Load()
+		return route != nil && route.ChatID == p.To && route.SessionKey == cmp.Or(p.SessionKey, "cli:"+p.To)
+	}
+	return p.Account != "" && a.ChannelManager.ReminderAccount(p.Channel) == p.Account
 }
 
 // Start connects MCP servers, builds the dispatcher, wires the subagent
@@ -134,7 +201,6 @@ func (a *App) Start(ctx context.Context) (err error) {
 		SkillLoader:     a.SkillLoader,
 		SessionStore:    a.SessionStore,
 		MCPManager:      a.MCPManager,
-		ToolRegistry:    a.ToolRegistry,
 	})
 	a.Dispatcher = NewDispatcher(DispatcherOptions{
 		Deliver:      a.deliverReply,

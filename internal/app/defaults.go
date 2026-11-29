@@ -29,7 +29,7 @@ func (a *App) configureDefaults() error {
 	reg := a.ToolRegistry
 	reg.Register(skills.NewReadTool(a.SkillLoader))
 	reg.Register(message.NewMessageTool(a.ChannelManager.Send))
-	reg.Register(crontool.NewCronTool(a.CronService))
+	reg.Register(crontool.NewCronTool(a.CronService, a.ChannelManager.ReminderAccount))
 	exec := a.Config.Tools.Exec
 	if exec.Enabled {
 		policy, err := shell.NewPolicy(exec.Allow, exec.Deny)
@@ -69,20 +69,15 @@ func (a *App) configureMCP() error {
 		return err
 	}
 	a.MCPManager = mcp.NewMCPManager(mcp.MCPManagerOptions{
-		Config:    mcpCfg,
-		Cache:     cache,
-		CachePath: mcpCfg.Settings.CachePath,
+		Config:             mcpCfg,
+		Cache:              cache,
+		DirectToolRegistry: a.ToolRegistry,
 	})
 	reg := a.ToolRegistry
-	a.MCPManager.SetMetadataChangeHook(func() {
-		refreshMCPDirectTools(reg, a.MCPManager)
-	})
-
 	reg.Register(mcp.NewMCPProxyTool(a.MCPManager))
 	reg.Register(mcp.NewMCPSearchTool(a.MCPManager))
 	reg.Register(mcp.NewMCPDescribeTool(a.MCPManager))
 	reg.Register(mcp.NewMCPCallTool(a.MCPManager))
-	refreshMCPDirectTools(reg, a.MCPManager)
 	return nil
 }
 

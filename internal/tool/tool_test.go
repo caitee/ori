@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
+	"time"
+
+	"ori/internal/llm"
 )
 
 func TestCastParamsPrimitives(t *testing.T) {
@@ -259,5 +263,46 @@ func TestExactNumericBounds(t *testing.T) {
 		if err != nil || string(raw) != `{"id":9007199254740993}` {
 			t.Fatalf("%s arguments = %s, %v", typ, raw, err)
 		}
+	}
+}
+
+type schemaBlockingTool struct {
+	syntheticTool
+	started chan struct{}
+	release chan struct{}
+}
+
+func (t *schemaBlockingTool) Parameters() map[string]any {
+	close(t.started)
+	<-t.release
+	return nil
+}
+
+func TestReplaceMatchingPublishesWhileReaderBuildsPriorDefinitions(t *testing.T) {
+	reg := NewRegistry()
+	old := &schemaBlockingTool{syntheticTool: syntheticTool{name: "old"}, started: make(chan struct{}), release: make(chan struct{})}
+	reg.Register(old)
+	reg.Register(&syntheticTool{name: "common"})
+	read := make(chan []llm.Tool, 1)
+	go func() { read <- reg.Definitions() }()
+	<-old.started
+	changed := make(chan struct{})
+	go func() {
+		reg.ReplaceMatching(func(t AgentTool) bool { return t == old }, []AgentTool{&syntheticTool{name: "new"}})
+		close(changed)
+	}()
+	select {
+	case <-changed:
+	case <-time.After(time.Second):
+		t.Error("building a tool schema blocked publication")
+	}
+	close(old.release)
+	defs := <-read
+	<-changed
+	if len(defs) != 2 || !slices.ContainsFunc(defs, func(t llm.Tool) bool { return t.Name == "old" }) || !slices.ContainsFunc(defs, func(t llm.Tool) bool { return t.Name == "common" }) {
+		t.Fatalf("prior definitions = %+v", defs)
+	}
+	if len(reg.All()) != 2 || reg.Has("old") || !reg.Has("new") || !reg.Has("common") {
+		t.Fatalf("current tools = %+v", reg.All())
 	}
 }

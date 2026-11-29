@@ -140,7 +140,7 @@ func TestLiveStatusLineStartsAtEdge(t *testing.T) {
 	m.status = "thinking"
 	m.initTranscriptViewport(100, 10)
 	out := plainView(m.View().Content)
-	if !strings.Contains(out, "\n• thinking") && !strings.Contains(out, "\n"+spinnerFrames[0]+" thinking") {
+	if !strings.Contains(out, "\n"+spinnerFrames[0]+" thinking") {
 		t.Fatalf("live status line should start at the edge:\n%s", out)
 	}
 }

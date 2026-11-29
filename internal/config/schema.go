@@ -28,7 +28,6 @@ type AgentDefaults struct {
 
 // ChannelsConfig defines channels settings
 type ChannelsConfig struct {
-	Telegram      TelegramConfig `mapstructure:"telegram" json:"telegram,omitzero"`
 	Discord       DiscordConfig  `mapstructure:"discord" json:"discord,omitzero"`
 	Slack         SlackConfig    `mapstructure:"slack" json:"slack,omitzero"`
 	Feishu        FeishuConfig   `mapstructure:"feishu" json:"feishu,omitzero"`

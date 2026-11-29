@@ -106,7 +106,9 @@ func TestManagementToggleMCPServerRefreshesDirectTools(t *testing.T) {
 	tmp := t.TempDir()
 	mcpPath := filepath.Join(tmp, "mcp.json")
 	server := mcp.MCPServerConfig{Name: "alpha", Command: "server", Enabled: true}
+	reg := tool.NewRegistry()
 	manager := mcp.NewMCPManager(mcp.MCPManagerOptions{
+		DirectToolRegistry: reg,
 		Config: &mcp.MCPConfig{
 			Settings: mcp.MCPSettings{DirectTools: mcp.DirectToolSelector{All: true}},
 			Servers:  map[string]mcp.MCPServerConfig{"alpha": server},
@@ -122,22 +124,17 @@ func TestManagementToggleMCPServerRefreshesDirectTools(t *testing.T) {
 			},
 		}},
 	})
-	reg := tool.NewRegistry()
 	reg.Register(mcp.NewMCPProxyTool(manager))
 	reg.Register(mcp.NewMCPSearchTool(manager))
 	reg.Register(mcp.NewMCPDescribeTool(manager))
 	reg.Register(mcp.NewMCPCallTool(manager))
-	for _, direct := range manager.DirectTools() {
-		reg.Register(direct)
-	}
 	if !reg.Has("mcp_alpha_echo") {
 		t.Fatalf("expected direct MCP tool before toggle")
 	}
 	mgmt := NewManagementService(ManagementOptions{
-		Config:       &config.Config{},
-		MCPPath:      mcpPath,
-		MCPManager:   manager,
-		ToolRegistry: reg,
+		Config:     &config.Config{},
+		MCPPath:    mcpPath,
+		MCPManager: manager,
 	})
 
 	if _, err := mgmt.ToggleMCPServer(context.Background(), "alpha"); err != nil {
@@ -159,7 +156,7 @@ func TestManagementToggleMCPServerRefreshesDirectTools(t *testing.T) {
 	}
 }
 
-func TestMCPSearchRefreshesDirectToolsThroughManagementHook(t *testing.T) {
+func TestMCPSearchAndManagementRefreshPublishDirectToolsOnce(t *testing.T) {
 	server := mcp.MCPServerConfig{Name: "alpha", Command: "server", Enabled: true}
 	factory := &managementMCPFactory{
 		tools: []mcp.MCPToolMeta{{
@@ -168,23 +165,23 @@ func TestMCPSearchRefreshesDirectToolsThroughManagementHook(t *testing.T) {
 			InputSchema: map[string]any{"type": "object"},
 		}},
 	}
+	reg := &publicationCounter{Registry: tool.NewRegistry()}
 	manager := mcp.NewMCPManager(mcp.MCPManagerOptions{
-		ClientFactory: factory,
+		DirectToolRegistry: reg,
+		ClientFactory:      factory,
 		Config: &mcp.MCPConfig{
 			Settings: mcp.MCPSettings{DirectTools: mcp.DirectToolSelector{All: true}},
 			Servers:  map[string]mcp.MCPServerConfig{"alpha": server},
 		},
 	})
-	reg := tool.NewRegistry()
 	reg.Register(mcp.NewMCPProxyTool(manager))
 	reg.Register(mcp.NewMCPSearchTool(manager))
 	if reg.Has("mcp_alpha_echo") {
 		t.Fatalf("direct MCP tool should not exist before metadata refresh")
 	}
-	_ = NewManagementService(ManagementOptions{
-		Config:       &config.Config{},
-		MCPManager:   manager,
-		ToolRegistry: reg,
+	mgmt := NewManagementService(ManagementOptions{
+		Config:     &config.Config{},
+		MCPManager: manager,
 	})
 
 	if _, err := reg.Execute(context.Background(), "mcp_search", "search-1", map[string]any{
@@ -195,6 +192,14 @@ func TestMCPSearchRefreshesDirectToolsThroughManagementHook(t *testing.T) {
 	if !reg.Has("mcp_alpha_echo") {
 		t.Fatalf("direct MCP tool should be registered after mcp_search refreshes metadata")
 	}
+	before := reg.publications
+	if err := mgmt.RefreshMCPServer(t.Context(), "alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if got := reg.publications - before; got != 1 {
+		t.Fatalf("one manual refresh published %d tool sets", got)
+	}
+
 }
 
 func writeManagementSkill(t *testing.T, path, name string) {
@@ -280,4 +285,14 @@ func TestConfigWriteFailureLeavesRuntimeAndConfigAlone(t *testing.T) {
 	if _, err := mgmt.SaveConfigFields(map[string]string{"agents.model": "edited"}); err == nil || cfg.Agents.Model != "original" {
 		t.Fatalf("failed write: err=%v model=%s", err, cfg.Agents.Model)
 	}
+}
+
+type publicationCounter struct {
+	tool.Registry
+	publications int
+}
+
+func (r *publicationCounter) ReplaceMatching(match func(tool.AgentTool) bool, replacements []tool.AgentTool) {
+	r.publications++
+	r.Registry.ReplaceMatching(match, replacements)
 }

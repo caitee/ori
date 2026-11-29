@@ -328,8 +328,10 @@ func TestMCPDirectToolsUseCachedMetadataAndStableNames(t *testing.T) {
 			"skip": {Name: "skip", ExcludeTools: []string{"hidden"}},
 		},
 	}
-	manager := NewMCPManager(MCPManagerOptions{
-		Config: cfg,
+	reg := tool.NewRegistry()
+	NewMCPManager(MCPManagerOptions{
+		DirectToolRegistry: reg,
+		Config:             cfg,
 		Cache: &MCPMetadataCache{Servers: map[string]MCPServerMetadata{
 			"chrome-devtools": {
 				ConfigHash: HashMCPServerConfig(cfg.Servers["chrome-devtools"]),
@@ -347,7 +349,7 @@ func TestMCPDirectToolsUseCachedMetadataAndStableNames(t *testing.T) {
 		}},
 	})
 
-	direct := manager.DirectTools()
+	direct := reg.All()
 	if len(direct) != 1 {
 		t.Fatalf("direct tools = %d; want 1", len(direct))
 	}

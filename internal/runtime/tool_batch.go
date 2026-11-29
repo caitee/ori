@@ -31,13 +31,18 @@ func executeToolBatch(ctx context.Context, assistant llm.AssistantMessage, cfg l
 	results := make([]llm.ToolResultMessage, len(calls))
 	var workers sync.WaitGroup
 	for i, call := range calls {
-		if cfg.toolExecution == tool.ExecutionParallel {
+		mode := cfg.toolExecution
+		if call.tool != nil {
+			mode = cmp.Or(call.tool.ExecutionMode(), mode)
+		}
+		if mode == tool.ExecutionParallel {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
 				results[i] = call.execute(ctx, assistant, cfg)
 			}()
 		} else {
+			workers.Wait()
 			results[i] = call.execute(ctx, assistant, cfg)
 		}
 	}

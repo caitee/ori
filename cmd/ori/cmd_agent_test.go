@@ -6,12 +6,12 @@ import (
 	"log"
 	"log/slog"
 	"os"
-
 	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/spf13/cobra"
 )
 
 // TestGenerateSessionKey verifies that generateSessionKey produces unique
@@ -107,5 +107,37 @@ func TestConfigureInteractiveLoggingSuppressesDefaultLogs(t *testing.T) {
 
 	if base.String() != "" {
 		t.Fatalf("interactive logging should suppress default log output, got %q", base.String())
+	}
+}
+
+func TestAgentMarkdownFlagPreservesRawAnswerAndReasoning(t *testing.T) {
+	flag := agentCmd.Flags().Lookup("markdown")
+	previous, changed := flag.Value.String(), flag.Changed
+	t.Cleanup(func() { _ = flag.Value.Set(previous); flag.Changed = changed })
+	if err := agentCmd.Flags().Set("markdown", "false"); err != nil {
+		t.Fatal(err)
+	}
+	const raw = "**bold** and $formula$"
+	for name, got := range map[string]string{
+		"one-shot answer":       renderMarkdown(raw),
+		"one-shot reasoning":    renderReasoningMarkdown(raw),
+		"interactive answer":    renderAssistantText(raw, 80),
+		"interactive reasoning": plainView(renderReasoningMarkdownForWidth(raw, 80)),
+	} {
+		if got != raw {
+			t.Errorf("%s = %q, want %q", name, got, raw)
+		}
+	}
+}
+
+func TestOneShotRestartDoesNotReplay(t *testing.T) {
+	old := agentMessageFlag
+	t.Cleanup(func() { agentMessageFlag = old })
+	agentMessageFlag = "/restart"
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	if err := runAgent(cmd, nil); err != nil || !strings.Contains(out.String(), "single-message session exits") {
+		t.Fatalf("restart: %q, %v", out.String(), err)
 	}
 }

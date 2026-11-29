@@ -2,9 +2,13 @@ package channels
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,6 +65,20 @@ func (c *DiscordChannel) Stop(ctx context.Context) error {
 	}
 	slog.Info("discord channel stopped")
 	return nil
+}
+
+// ReminderAccount binds persisted reminders to these bot credentials without storing the token.
+func (c *DiscordChannel) ReminderAccount() string {
+	prefix, _, ok := strings.Cut(c.config.Token, ".")
+	if ok {
+		decoded, err := base64.RawURLEncoding.DecodeString(prefix)
+		id, parseErr := strconv.ParseUint(string(decoded), 10, 64)
+		if err == nil && parseErr == nil && id != 0 {
+			return "discord:" + strconv.FormatUint(id, 10)
+		}
+	}
+	// Opaque credentials have no locally identifiable bot ID.
+	return fmt.Sprintf("credential:%x", sha256.Sum256([]byte(c.config.Token)))
 }
 
 func (c *DiscordChannel) Send(ctx context.Context, msg bus.OutboundMessage) error {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -379,5 +380,35 @@ func TestSteeringStartsTranscriptBlockAtConsumption(t *testing.T) {
 	m.reduceRuntimeEvent(runtime.Event{Kind: runtime.EventMessageStart, Timestamp: time.Now(), Data: runtime.MessageStartData{Message: msg}})
 	if previous == m.transcript.activeAssistant() || len(m.transcript.blocks) != 4 || m.transcript.blocks[2].user.content != "second" {
 		t.Fatal("missing steering input or reply block")
+	}
+}
+
+func TestOnlyCurrentCLIConversationAcceptsReminder(t *testing.T) {
+	b := bus.New(2)
+	d := app.NewDispatcher(app.DispatcherOptions{Bus: b})
+	m := newInteractiveModel(d, b, "cli:target", "target", "")
+	defer m.shutdown()
+	for _, key := range []string{"cli:elsewhere", "cli:target"} {
+		receipt := bus.NewDeliveryReceipt()
+		m.Update(responseMsg{receipt: receipt, sessionKey: key, chatID: "target", content: "reminder"})
+		if err := receipt.Wait(t.Context()); (err == nil) != (key == "cli:target") {
+			t.Fatalf("route %s returned %v", key, err)
+		}
+	}
+	// A message can already be in the UI queue when the scheduler stops.
+	cancelled := bus.NewDeliveryReceipt()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := cancelled.Wait(ctx); err != context.Canceled {
+		t.Fatal(err)
+	}
+	count := len(m.transcript.blocks)
+	m.Update(responseMsg{receipt: cancelled, sessionKey: "cli:target", chatID: "target", content: "withdrawn reminder"})
+	if len(m.transcript.blocks) != count {
+		t.Fatal("displayed a withdrawn reminder")
+	}
+	block := m.transcript.blocks[len(m.transcript.blocks)-1]
+	if block.system == nil || block.system.message != "reminder" {
+		t.Fatalf("acknowledged missing reminder: %+v", block)
 	}
 }

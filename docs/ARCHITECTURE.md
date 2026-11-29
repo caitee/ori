@@ -108,7 +108,8 @@ type AgentTool interface {
 ```
 
 - `schema.go` — JSON Schema argument conversion and validation, including nullable objects and exact numeric bounds
-- `registry.go` — concurrent-safe `Register / Unregister / Get / Has / All / Definitions`
+- `registry.go` — concurrent-safe `Register / Unregister / ReplaceMatching / Get / Has / All / Definitions`
+- 工具可以覆盖 agent 的默认执行模式。连续的并行调用可以同时运行，串行调用会等待前一组结束。结果按模型发出调用的顺序返回。
 - The stock file, web, cron, message, shell, spawn and MCP tools implement `tool.AgentTool` directly. The registry and runtime both call `tool.PrepareCallArguments` before execution.
 - `Result.Content` carries typed blocks into the next model request and session history. `read_file` returns image bytes as base64 in `llm.ImageContent` with their MIME type. Responses and Anthropic embed the image in the tool result. Chat Completions attaches images in a user-role message after the corresponding batch of tool replies.
 - `Result.Terminate = true` ends automatic tool iteration when all results in a batch request termination
@@ -156,13 +157,21 @@ Pi-mono equivalent: `packages/agent/src/agent.ts` (Agent object) + `agent-loop.t
 
 - `App` holds shared infra: `bus.MessageBus`, `session.SessionStore`, `tool.Registry`, `llm.Registry`, `channels.Manager`, `cron.CronService`.
 - The stock `read_skill` tool in `internal/skills` implements the `internal/tool` contract and returns `internal/llm` text content. It shares the app's skill loader with the prompt builder and slash commands, including embedded skills and visibility settings.
-- `Dispatcher` keeps an agent per session. Interactive input from the same conversation steers the active agent at the next model boundary. Direct calls and background completions wait their turn. Explicit stop and reset commands cancel work. An idle agent expires 30 minutes after its run finishes. After expiration, a reset, or a settings change, the next turn rebuilds the agent from the stored history.
+- `Dispatcher` keeps an agent per session. Interactive input from the same conversation steers the active agent at the next model boundary. Direct calls and background completions wait their turn. Explicit stop and reset commands cancel work. An idle agent expires 30 minutes after its run finishes. After expiration, a transcript change by another instance, a reset, or a settings change, the next turn rebuilds the agent from the stored history.
 - Foreground and child agents read one immutable `AgentSettings` through an atomic pointer. A configuration change replaces the whole snapshot. A running prompt finishes with the settings it started with.
 - The session package owns typed content blocks, the JSONL codec and tool-call replay. The store appends each message to disk and loads independent transcript snapshots on demand. JSONL filenames use the SHA-256 digest of the full session key. The original key is stored in the metadata row.
 - `defaults.go` constructs protocol clients, tool families, filesystem roots, MCP and configured channels directly. Channel fields come from `channels.<name>`; the existing channel environment variables supply missing credentials.
-- The shell tool runs every command through `shell.PolicyHook`. `shell.Policy` parses the command with `mvdan.cc/sh` and checks every invocation against the deny rules, the high-risk list, the allow rules and the read-only list. When approval is needed, `CommandApprovals` publishes an outbound message to the originating conversation with an `ApprovalPrompt` in `bus.OutboundMetadataApproval`. The TUI and `ori agent -m` answer through `CommandApprovals.Resolve`. Chat channels show the message text and answer with `/allow`, `/allow session` or `/deny`. Rules approved for a session last until the session is reset.
-- The message tool invokes the selected channel adapter. Telegram and Discord send HTTP requests, and the CLI uses its local output queue. Unsupported adapters return an error. Reminders capture the invoking chat and session key, including custom conversation keys.
+- The shell tool runs every command through `shell.PolicyHook`. `shell.Policy` parses the command with `mvdan.cc/sh` and checks every invocation against the deny rules, the high-risk list, the allow rules and the read-only list. When approval is needed, `CommandApprovals` publishes an outbound message to the originating conversation with an `ApprovalPrompt` in `bus.OutboundMetadataApproval`. The TUI and `ori agent -m` answer through `CommandApprovals.Resolve`. The built-in Discord adapter supports outgoing messages only. A custom adapter with inbound support can submit `/allow`, `/allow session` or `/deny` to the dispatcher. Rules approved for a session last until the session is reset.
+- The message tool invokes the selected channel adapter. Discord sends HTTP requests, and the CLI uses its local output queue. Unsupported adapters return an error. Reminders capture the invoking chat and session key, including custom conversation keys.
 - `SubagentManager` spawns **child** `runtime.Agent` instances with a fresh snapshot of the tool registry for each task. Children exclude `spawn` and enforce the resulting tool names with an `AllowList` hook. The manager publishes the final assistant text back to the parent session as a background message addressed to the original channel and chat. Completion waits for the foreground turn. Children run under the application context until completion, session stop, or shutdown.
+
+共享工作区中的前台对话、提醒和会话重置使用同一把会话文件锁。取得锁后，调度器重新核对任务和接收账号。每个实例最多同时处理 8 个会话，同一会话每次只处理一条到期提醒。不同实例按本次到期记录加锁，避免同时投递同一条提醒。
+
+提醒首次调用模型失败时，失败原因和重试时间保存在任务记录里。首次执行工具前，调度器保存中断提示并提交本轮对话历史。纯文本回复与本次到期标识一起写入历史，重启后可直接恢复回复。工具可能已执行而总结中断时，发送保存的中断提示。主动停止会结束本次执行，周期提醒保留下次计划。
+
+CLI 在目标会话显示提醒后确认，Discord 在对应机器人发送成功后确认。确认先写入本次提醒的回执，再并入任务记录。若进程在接收方接受消息和本地回执写入之间崩溃，提醒可能重复送达。临时投递错误按退避时间重试，永久拒绝会停用任务并保留可查询的失败原因。缺少账号归属的旧 Discord 提醒需要在原账号重新创建。
+
+`/restart` 由入口处理。Dispatcher 回复发起命令的聊天后发出重启信号，入口等待通道、调度器和工具停止后，再通过仅供进程入口使用的 `internal/process.Restart` 启动新实例。单次命令 `ori agent -m /restart` 直接结束，以免重新提交输入。
 
 ## Shared Primitives
 
@@ -221,7 +230,7 @@ Helper predicates (`IsContextOverflow`, `IsAPIKeyMissing`, `IsToolExecutionTimeo
 
 1. A channel publishes an inbound message with its session key. The dispatcher handles slash commands or passes the input to the session agent.
 2. The runtime streams the model response and executes requested tools. The session store appends each completed user, assistant and tool message. The TUI receives runtime events directly.
-3. The dispatcher delivers the final reply to the originating channel. Child completions and reminders enter the same dispatcher as background messages.
+3. The dispatcher delivers the final reply to the originating channel. 子任务完成后通过入站队列通知父会话。到期提醒直接等待目标会话，准备并保存回复，再交给 CLI 或通道投递。调度器收到确认后更新任务记录。
 
 ## Extending
 

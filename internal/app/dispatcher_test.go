@@ -945,3 +945,45 @@ func TestDispatcherReportsTranscriptFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatcherRequestsRestartAfterReply(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	b := bus.New(2)
+	d := app.NewDispatcher(app.DispatcherOptions{Bus: b, Deliver: func(ctx context.Context, msg bus.OutboundMessage) error {
+		if msg.Content != "Restarting..." {
+			t.Errorf("restart reply = %q", msg.Content)
+		}
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	}})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = d.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	in := bus.InboundMessage{Channel: "cli", ChatID: "test", Content: "/restart"}
+	b.PublishInbound(in)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("no restart acknowledgement")
+	}
+	select {
+	case <-d.RestartRequested():
+		t.Fatal("restart before command reply")
+	default:
+	}
+	close(release)
+	select {
+	case <-d.RestartRequested():
+	case <-time.After(time.Second):
+		t.Fatal("missing restart signal")
+	}
+	// Interactive commands take the direct path and may race an inbound request.
+	if r, ok := d.ExecuteCommand(ctx, "/restart", in); !ok || r == nil || !r.Restart {
+		t.Fatal("missing direct restart result")
+	}
+}

@@ -12,8 +12,8 @@ import (
 )
 
 func TestCronIntervalAfterArgumentValidation(t *testing.T) {
-	service := cron.NewCronService(filepath.Join(t.TempDir(), "jobs.json"), nil)
-	cronTool := NewCronTool(service)
+	service := cron.NewCronService(filepath.Join(t.TempDir(), "jobs.json"), nil, nil, nil)
+	cronTool := NewCronTool(service, nil)
 	ctx := bus.WithOrigin(t.Context(), bus.Origin{Channel: "cli", ChatID: "test", SessionKey: "thread"})
 	registry := tool.NewRegistry()
 	registry.Register(cronTool)

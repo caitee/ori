@@ -10,6 +10,7 @@ import (
 	"ori/internal/app"
 	"ori/internal/config"
 	"ori/internal/monitoring"
+	"ori/internal/process"
 )
 
 func main() {
@@ -43,13 +44,21 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
-	go func() {
-		sig := <-sigCh
+	restart := false
+	select {
+	case sig := <-sigCh:
 		slog.Info("received signal, shutting down", "signal", sig)
-		_ = healthSrv.Close()
-		application.Stop()
-	}()
-
-	<-application.Done()
+	case <-application.Dispatcher.RestartRequested():
+		restart = true
+	}
+	signal.Stop(sigCh)
+	_ = healthSrv.Close()
+	application.Stop()
+	if restart {
+		if err := process.Restart(); err != nil {
+			slog.Error("restart failed", "error", err)
+			os.Exit(1)
+		}
+	}
 	slog.Info("gateway stopped")
 }

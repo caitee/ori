@@ -5,13 +5,6 @@ import (
 	"os"
 )
 
-// TelegramConfig configures the telegram channel.
-type TelegramConfig struct {
-	Token     string   `mapstructure:"token" json:"token,omitempty"`
-	AllowFrom []string `mapstructure:"allow_from" json:"allow_from,omitempty"`
-	BotName   string   `mapstructure:"bot_name" json:"bot_name,omitempty"`
-}
-
 // DiscordConfig configures the discord channel.
 type DiscordConfig struct {
 	Token     string   `mapstructure:"token" json:"token,omitempty"`
@@ -77,7 +70,6 @@ type MochatConfig struct {
 
 // Resolved returns effective channel credentials without copying environment secrets into saved configuration.
 func (c ChannelsConfig) Resolved() ChannelsConfig {
-	c.Telegram.Token = cmp.Or(c.Telegram.Token, os.Getenv("TELEGRAM_BOT_TOKEN"))
 	c.Discord.Token = cmp.Or(c.Discord.Token, os.Getenv("DISCORD_BOT_TOKEN"))
 	c.Slack.Token = cmp.Or(c.Slack.Token, os.Getenv("SLACK_BOT_TOKEN"))
 	c.Feishu.AppID = cmp.Or(c.Feishu.AppID, os.Getenv("FEISHU_APP_ID"))

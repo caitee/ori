@@ -80,6 +80,9 @@ func (d *Dispatcher) ExecuteCommand(ctx context.Context, content string, inbound
 			return &CommandResult{Text: fmt.Sprintf("Could not reset session: %v", err)}, true
 		}
 	}
+	if result != nil && result.Restart {
+		d.requestRestart()
+	}
 	return result, handled
 }
 

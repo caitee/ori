@@ -83,12 +83,12 @@ direct tools 依赖缓存。新 server 第一次接入时，先通过 `mcp` prox
 - 合并 MCP 配置。
 - 懒连接和显式连接。
 - `eager`/`keep-alive` 启动连接。
-- idle timeout 后关闭非 keep-alive session。
+- 工具调用或元数据刷新完成后开始计算空闲时间。下次使用 MCP 时回收空闲超时的非 keep-alive 会话。
 - 失败后进入 backoff，默认 60 秒。
 - 刷新 tool/resource/prompt 元数据缓存。
 - 缓存远端 server instructions，并合并 host 配置里的 server 描述。
-- 维护元数据刷新 hook，让模型可见的 direct tools 能热更新。
-- 关闭应用时关闭 MCP sessions 并保存缓存。
+- 元数据写入成功后，一次替换注册表中的 direct tools。并发开始的会话可以读到完整的旧工具集或新工具集。
+- 同一服务的首次并发调用共用一个连接。关闭应用时取消建连，回收已建立的连接。
 
 ### Transport
 
@@ -132,6 +132,8 @@ Ori 默认只加载两个 MCP 配置文件，后者覆盖前者：
 ~/.ori/mcp-cache.json
 ```
 
+多个实例刷新同一缓存时，会在文件锁内读取最新内容，按服务器合并后再原子替换缓存文件。状态计数、列表、搜索和详情只显示当前配置已启用、且配置哈希匹配的服务器元数据。
+
 缓存只保存 tool/resource/prompt 元数据、远端 server instructions、展示名和 server config hash，不保存明文 env/header secret。hash 会随影响连接、搜索语义和工具暴露的配置变化而变化，从而触发缓存失效。
 
 ## 配置字段
@@ -157,7 +159,7 @@ Ori 默认只加载两个 MCP 配置文件，后者覆盖前者：
 | `description` | string | host 侧写给模型看的 server 能力摘要，会进入搜索索引和 direct tool 描述。 |
 | `instructions` | string | host 侧写给模型看的使用建议；如果设置，会优先于远端 server instructions。 |
 | `transport` | string | 显式 transport。 |
-| `timeout` | number | 秒。HTTP transport 请求超时；也是未设置 `toolTimeout` 时的默认 tool 调用超时。 |
+| `timeout` | number | 秒。限制 HTTP 请求和 SSE 握手时间。SSE 握手成功后保持连接，远端断开后下次调用会重新连接。也是单次调用的默认超时。 |
 | `toolTimeout` | number | 秒。单次 tool/resource/prompt 调用超时，优先于 `timeout`。 |
 | `lifecycle` | string | `lazy`、`eager`、`keep-alive`。默认 `lazy`。 |
 | `enabled` | boolean | 是否启用该 server。 |
@@ -234,7 +236,7 @@ export MINIMAX_API_KEY="your_api_key"
 }
 ```
 
-缓存刷新后重启 Ori，`web_search` 会以 direct tool 形式暴露为：
+缓存刷新后，`web_search` 会以 direct tool 形式暴露为：
 
 ```text
 mcp_minimax_web_search
@@ -380,7 +382,7 @@ mcp_minimax_web_search
 6. 调用 `mcp list` 或 `mcp search` 确认工具元数据。
 7. 调用 `mcp describe` 查看工具参数。
 8. 用 `mcp call` 传 `arguments` 调用工具。
-9. 需要 direct tools 时，配置 `directTools`，刷新缓存并重启 Ori。
+9. 需要 direct tools 时，在启动前配置 `directTools`，连接服务刷新缓存。
 
 ## 常见问题
 
@@ -409,7 +411,7 @@ mcp_minimax_web_search
 
 ### direct tool 没出现
 
-direct tools 来自缓存。先通过 `mcp connect`、`mcp list` 或 `mcp search` 刷新缓存，然后重启 Ori。还要确认：
+direct tools 来自缓存。先通过 `mcp connect`、`mcp list` 或 `mcp search` 加载元数据。更新已缓存的工具列表请使用 `mcp connect`。还要确认：
 
 - `settings.directTools` 或 server 的 `directTools` 已开启。
 - tool 没有被 `excludeTools` 排除。

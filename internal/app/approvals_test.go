@@ -18,7 +18,7 @@ func newTestApprovals(timeout time.Duration) (*CommandApprovals, chan bus.Outbou
 	}, timeout), sent
 }
 
-var testOrigin = bus.Origin{Channel: "telegram", ChatID: "c1", SessionKey: "telegram:c1", SenderID: "alice"}
+var testOrigin = bus.Origin{Channel: "discord", ChatID: "c1", SessionKey: "discord:c1", SenderID: "alice"}
 
 func requestAsync(c *CommandApprovals, ctx context.Context, req shell.ApprovalRequest) chan shell.ApprovalDecision {
 	out := make(chan shell.ApprovalDecision, 1)
@@ -36,20 +36,20 @@ func TestCommandApprovalsRoutesRequestToOrigin(t *testing.T) {
 
 	msg := <-sent
 	prompt, ok := msg.Metadata[bus.OutboundMetadataApproval].(ApprovalPrompt)
-	if !ok || msg.Channel != "telegram" || msg.ChatID != "c1" || msg.SessionKey != "telegram:c1" {
+	if !ok || msg.Channel != "discord" || msg.ChatID != "c1" || msg.SessionKey != "discord:c1" {
 		t.Fatalf("request routed to %+v", msg)
 	}
 	if !strings.Contains(msg.Content, "/allow session") || !strings.Contains(msg.Content, "make build") {
 		t.Fatalf("request text = %q", msg.Content)
 	}
 
-	if _, ok := c.ResolveOldest(bus.Origin{SessionKey: "telegram:c1", SenderID: "mallory"}, shell.ApprovalOnce); ok {
+	if _, ok := c.ResolveOldest(bus.Origin{SessionKey: "discord:c1", SenderID: "mallory"}, shell.ApprovalOnce); ok {
 		t.Fatal("another sender must not answer the request")
 	}
-	if _, ok := c.ResolveOldest(bus.Origin{SessionKey: "telegram:other", SenderID: "alice"}, shell.ApprovalOnce); ok {
+	if _, ok := c.ResolveOldest(bus.Origin{SessionKey: "discord:other", SenderID: "alice"}, shell.ApprovalOnce); ok {
 		t.Fatal("another session must not answer the request")
 	}
-	got, ok := c.ResolveOldest(bus.Origin{SessionKey: "telegram:c1", SenderID: "alice"}, shell.ApprovalForSession)
+	got, ok := c.ResolveOldest(bus.Origin{SessionKey: "discord:c1", SenderID: "alice"}, shell.ApprovalForSession)
 	if !ok || got.ID != prompt.ID {
 		t.Fatalf("ResolveOldest = %+v, %v", got, ok)
 	}
@@ -117,7 +117,7 @@ func TestCommandApprovalsRequiresOrigin(t *testing.T) {
 func TestAllowAndDenyCommands(t *testing.T) {
 	c, sent := newTestApprovals(time.Minute)
 	d := &Dispatcher{approvals: c}
-	inbound := bus.InboundMessage{Channel: "telegram", ChatID: "c1", SessionKey: "telegram:c1", SenderID: "alice"}
+	inbound := bus.InboundMessage{Channel: "discord", ChatID: "c1", SessionKey: "discord:c1", SenderID: "alice"}
 
 	res, err := handleAllow(context.Background(), d, "", inbound)
 	if err != nil || !strings.Contains(res.Text, "No command") {

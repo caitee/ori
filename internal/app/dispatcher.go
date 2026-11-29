@@ -4,7 +4,7 @@
 //
 // Responsibilities:
 //
-//   - consume bus.InboundMessage (channels, cron, TUI)
+//   - consume bus.InboundMessage (channels, subagent completions, TUI)
 //   - route "/command" inputs to the command handler
 //   - otherwise submit the message to the runtime.Agent, cancelling or
 //     steering any in-flight run for the same session as appropriate
@@ -54,9 +54,11 @@ type Dispatcher struct {
 	reasoningStates sync.Map // sessionKey -> bool
 
 	// running tracks the latest run reserved for each session.
-	mu             sync.Mutex
-	running        map[string]*activeRun
-	inboundWorkers sync.WaitGroup
+	mu               sync.Mutex
+	running          map[string]*activeRun
+	inboundWorkers   sync.WaitGroup
+	restartOnce      sync.Once
+	restartRequested chan struct{}
 
 	// runtime event fan-out: every listener sees every Agent's events,
 	// filtered by SessionID on the subscriber side.
@@ -71,6 +73,8 @@ type Dispatcher struct {
 	subagents SubagentSpawner
 }
 
+var errSessionStopped = fmt.Errorf("session stopped by user")
+
 type activeRun struct {
 	reusable  *sessionAgent // published to the idle cache only after this run finishes
 	ctx       context.Context
@@ -80,7 +84,7 @@ type activeRun struct {
 	agent     *runtime.Agent
 	pending   []runtime.AgentMessage
 	done      chan struct{}
-	cancel    context.CancelFunc
+	cancel    context.CancelCauseFunc
 }
 
 // CommandHandler adapts simple text commands into the metadata-aware registry.
@@ -122,6 +126,7 @@ func NewDispatcher(opts DispatcherOptions) *Dispatcher {
 		approvals:        opts.Approvals,
 		commands:         map[string]Command{},
 		running:          map[string]*activeRun{},
+		restartRequested: make(chan struct{}),
 		runtimeListeners: map[int]func(runtime.Event){},
 	}
 	d.settings.Store(&opts.Settings)
@@ -191,6 +196,13 @@ func (d *Dispatcher) Management() *ManagementService { return d.management }
 // to publish inbound or consume outbound without holding the whole App.
 func (d *Dispatcher) Bus() bus.MessageBus { return d.bus }
 
+// RestartRequested closes when the host should finish shutdown and relaunch.
+func (d *Dispatcher) RestartRequested() <-chan struct{} { return d.restartRequested }
+
+func (d *Dispatcher) requestRestart() {
+	d.restartOnce.Do(func() { close(d.restartRequested) })
+}
+
 // StartTime reports when Run was first invoked.
 func (d *Dispatcher) StartTime() time.Time {
 	d.mu.Lock()
@@ -221,6 +233,11 @@ func (d *Dispatcher) resetReservedSession(key string, run *activeRun) error {
 	if run.previous != nil {
 		<-run.previous.done
 	}
+	unlock, err := d.sessionStore.LockTurn(run.ctx, key)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := d.sessionStore.Reset(key); err != nil {
 		return err
 	}
@@ -234,11 +251,20 @@ func (d *Dispatcher) resetReservedSession(key string, run *activeRun) error {
 // AbortSession cancels the in-flight agent for a session. Returns true
 // if a cancellation happened.
 func (d *Dispatcher) AbortSession(key string) bool {
+	return d.cancelSession(key, errSessionStopped)
+}
+
+// LeaveSession interrupts work on a detached CLI route. Its reminders stay pending.
+func (d *Dispatcher) LeaveSession(key string) {
+	d.cancelSession(key, context.Canceled)
+}
+
+func (d *Dispatcher) cancelSession(key string, cause error) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	run := d.running[key]
 	for p := run; p != nil; p = p.previous {
-		p.cancel()
+		p.cancel(cause)
 	}
 	return run != nil
 }
@@ -250,11 +276,11 @@ func (d *Dispatcher) reserveRun(ctx context.Context, key string, interrupt bool)
 		d.mu.Lock()
 		previous := d.running[key]
 		if previous == nil || interrupt {
-			runCtx, cancel := context.WithCancel(ctx)
+			runCtx, cancel := context.WithCancelCause(ctx)
 			run := &activeRun{ctx: runCtx, cancel: cancel, done: make(chan struct{})}
 			if previous != nil {
 				for p := previous; p != nil; p = p.previous {
-					p.cancel()
+					p.cancel(errSessionStopped)
 				}
 				run.previous = previous
 			}
@@ -287,7 +313,7 @@ func (d *Dispatcher) takeIdleAgent(key string) *sessionAgent {
 }
 
 func (d *Dispatcher) finishRun(key string, run *activeRun) {
-	run.cancel()
+	run.cancel(nil)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if entry := run.reusable; entry != nil {
@@ -339,13 +365,17 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 				return nil
 			}
 			d.handleInbound(ctx, msg)
+			select {
+			case <-d.restartRequested:
+				return nil
+			default:
+			}
 		}
 	}
 }
 
 // ProcessDirect runs a one-shot prompt without going through the inbound
-// channel. Returns the final OutboundMessage. Used by cron, tests, and the
-// -m single-shot CLI mode.
+// channel and returns its final reply.
 func (d *Dispatcher) ProcessDirect(ctx context.Context, content, sessionKey, channel, chatID string) (*bus.OutboundMessage, error) {
 	msg := bus.InboundMessage{
 		Channel:    channel,
@@ -354,6 +384,7 @@ func (d *Dispatcher) ProcessDirect(ctx context.Context, content, sessionKey, cha
 		Content:    content,
 		SessionKey: sessionKey,
 	}
+
 	msg.SessionKey = msg.EffectiveSessionKey()
 	run, err := d.reserveRun(ctx, msg.SessionKey, false)
 	if err != nil {
@@ -377,18 +408,14 @@ func (d *Dispatcher) handleInbound(ctx context.Context, inbound bus.InboundMessa
 					if err := d.resetReservedSession(inbound.SessionKey, run); err != nil {
 						result = &CommandResult{Text: fmt.Sprintf("Could not reset session: %v", err)}
 					}
-					if out := d.outboundFromCommandResult(inbound, result); out != nil {
-						d.publish(ctx, *out)
-					}
+					d.finishCommand(ctx, inbound, result)
 				}()
 				return
 			}
 			if result != nil && result.PromptReplacement != "" {
 				inbound.Content = result.PromptReplacement
 			} else {
-				if out := d.outboundFromCommandResult(inbound, result); out != nil {
-					d.publish(ctx, *out)
-				}
+				d.finishCommand(ctx, inbound, result)
 				return
 			}
 		}
@@ -407,7 +434,7 @@ func (d *Dispatcher) handleInbound(ctx context.Context, inbound bus.InboundMessa
 		d.mu.Unlock()
 		return
 	}
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancelCause(ctx)
 	run := &activeRun{ctx: runCtx, cancel: cancel, done: make(chan struct{}), previous: previous, route: route, accepting: !inbound.Background}
 	d.running[inbound.SessionKey] = run
 	d.mu.Unlock()
@@ -424,21 +451,11 @@ func (d *Dispatcher) handleInbound(ctx context.Context, inbound bus.InboundMessa
 		out, err := d.runTurn(run, inbound)
 		if err != nil {
 			slog.Error("dispatcher: runTurn failed", "error", err, "session", inbound.SessionKey)
-			// Format error for user and publish as outbound message
 			reason := llm.StopReasonError
 			if run.ctx.Err() != nil {
 				reason = llm.StopReasonAborted
 			}
-			userMsg := errors.FormatUserMessage(err)
-			d.publish(ctx, bus.OutboundMessage{
-				SessionKey: inbound.SessionKey,
-				Channel:    inbound.Channel,
-				ChatID:     inbound.ChatID,
-				Content:    userMsg,
-				Metadata:   map[string]any{"stop_reason": string(reason), bus.OutboundMetadataPromptTime: inbound.Timestamp},
-				ReplyTo:    inbound.SenderID,
-			})
-			return
+			out = &bus.OutboundMessage{SessionKey: inbound.SessionKey, Channel: inbound.Channel, ChatID: inbound.ChatID, Content: errors.FormatUserMessage(err), Metadata: map[string]any{"stop_reason": string(reason), bus.OutboundMetadataPromptTime: inbound.Timestamp}, ReplyTo: inbound.SenderID}
 		}
 		if out != nil {
 			d.publish(ctx, *out)
@@ -446,12 +463,25 @@ func (d *Dispatcher) handleInbound(ctx context.Context, inbound bus.InboundMessa
 	}()
 }
 
-func (d *Dispatcher) publish(ctx context.Context, msg bus.OutboundMessage) {
-	if d.deliver != nil {
-		if err := d.deliver(ctx, msg); err != nil {
-			slog.Warn("could not deliver reply", "channel", msg.Channel, "error", err)
-		}
+func (d *Dispatcher) finishCommand(ctx context.Context, inbound bus.InboundMessage, result *CommandResult) {
+	reply := d.outboundFromCommandResult(inbound, result)
+	if reply != nil && d.publish(ctx, *reply) != nil {
 		return
 	}
-	d.bus.PublishOutbound(msg)
+	if result != nil && result.Restart {
+		d.requestRestart()
+	}
+}
+
+func (d *Dispatcher) publish(ctx context.Context, msg bus.OutboundMessage) error {
+	var err error
+	if d.deliver != nil {
+		err = d.deliver(ctx, msg)
+	} else {
+		err = d.bus.SendOutbound(ctx, msg)
+	}
+	if err != nil {
+		slog.Warn("could not deliver reply", "channel", msg.Channel, "error", err)
+	}
+	return err
 }

@@ -19,6 +19,8 @@ const (
 	CodeRuntimeToolIterationLimit Code = "runtime.tool_iteration_limit"
 	CodeRuntimeInternalError      Code = "runtime.internal_error"
 
+	CodeDeliveryRejected Code = "channel.delivery_rejected"
+
 	CodeConfigInvalid      Code = "config.invalid"
 	CodeConfigMissingValue Code = "config.missing_value"
 )
@@ -45,3 +47,6 @@ func hasCode(err error, code Code) bool {
 	}
 	return structured != nil && structured.Code == code
 }
+
+// IsDeliveryRejected reports a durable rejection by the destination channel.
+func IsDeliveryRejected(err error) bool { return hasCode(err, CodeDeliveryRejected) }

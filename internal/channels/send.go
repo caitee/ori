@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+
+	orierrors "ori/internal/errors"
 )
 
 // postMessage only acknowledges a send after the platform accepts the request.
@@ -31,8 +33,17 @@ func postMessage(ctx context.Context, endpoint, authorization string, payload ma
 		return fmt.Errorf("channel delivery failed")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("channel rejected message (HTTP %d)", resp.StatusCode)
+	status := resp.StatusCode
+	if status >= 200 && status < 300 {
+		return nil
 	}
-	return nil
+	switch status {
+	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooEarly, http.StatusTooManyRequests:
+		// These client errors can succeed after a delay.
+	default:
+		if status >= 400 && status < 500 {
+			return orierrors.New(orierrors.CategoryChannel, orierrors.SeverityError, orierrors.CodeDeliveryRejected, fmt.Sprintf("channel rejected message (HTTP %d)", status))
+		}
+	}
+	return fmt.Errorf("channel delivery failed (HTTP %d)", status)
 }

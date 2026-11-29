@@ -156,16 +156,24 @@ func (m *interactiveModel) statusLine(asst *assistantBlock, elapsed time.Duratio
 	if m.stopRequested {
 		label = "Stopping"
 	}
-	suffix := " · " + turnDuration(elapsed)
-	if !m.stopRequested && m.focus == focusInput && m.panel == nil && width >= lipgloss.Width(suffix+" · Esc to stop")+12 {
-		suffix += " · Esc to stop"
-	}
 	mark := "•"
 	if label != "responding" {
 		mark = spinnerFrames[m.spinnerIdx]
 	}
-	budget := width - lipgloss.Width(mark+" "+suffix)
-	return spinnerStyle.Render(mark) + " " + toolRunningStyle.Render(fitLine(label, max(1, budget))) + waitingStyle.Render(suffix)
+	// Reserve room for the action before adding timing and keyboard hints.
+	available := width - lipgloss.Width(mark) - 1
+	minLabel := min(10, lipgloss.Width(label))
+	if available < minLabel {
+		return toolRunningStyle.Render(fitLine(label, max(1, width)))
+	}
+	suffix := " · " + turnDuration(elapsed)
+	const stopHint = " · Esc to stop"
+	if available-minLabel < lipgloss.Width(suffix) {
+		suffix = ""
+	} else if !m.stopRequested && m.focus == focusInput && m.panel == nil && available-minLabel >= lipgloss.Width(suffix+stopHint) {
+		suffix += stopHint
+	}
+	return spinnerStyle.Render(mark) + " " + toolRunningStyle.Render(fitLine(label, available-lipgloss.Width(suffix))) + waitingStyle.Render(suffix)
 }
 
 // inputLine keeps the insertion point visible in the single-line editor.

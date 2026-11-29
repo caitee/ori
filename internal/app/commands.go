@@ -3,9 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"log/slog"
-	"os"
-	"os/exec"
 	"sort"
 	"strings"
 	"time"
@@ -43,6 +40,7 @@ type CommandResult struct {
 	Markdown          string
 	Status            string
 	ResetSession      bool
+	Restart           bool
 	ClearViewport     bool
 	PromptReplacement string
 	UIRequest         string
@@ -136,18 +134,7 @@ func resolveApproval(d *Dispatcher, inbound bus.InboundMessage, decision shell.A
 }
 
 func handleRestart(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		cmd := exec.Command(os.Args[0], os.Args[1:]...)
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			slog.Error("restart failed", "error", err)
-		}
-		os.Exit(0)
-	}()
-	return &CommandResult{Text: "Restarting...", Status: "restarting"}, nil
+	return &CommandResult{Text: "Restarting...", Status: "restarting", Restart: true}, nil
 }
 
 func handleStatus(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {

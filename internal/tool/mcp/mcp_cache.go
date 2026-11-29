@@ -1,14 +1,18 @@
 package mcp
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
 
 	"ori/internal/jsonutil"
+
+	"github.com/gofrs/flock"
 )
 
 // Version 1 catalogs may contain only the first page of each list.
@@ -86,23 +90,42 @@ func LoadMCPMetadataCache(path string) (*MCPMetadataCache, error) {
 	return cache, nil
 }
 
+// lockCache serializes read-modify-rename across all managers using the path.
+func lockCache(ctx context.Context, path string) (*flock.Flock, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return nil, err
+	}
+	lock := flock.New(path + ".lock")
+	if _, err := lock.TryLockContext(ctx, 25*time.Millisecond); err != nil {
+		return nil, err
+	}
+	return lock, nil
+}
+
 // Save writes the cache to disk.
 func (c *MCPMetadataCache) Save(path string) error {
 	if c == nil || path == "" {
 		return nil
 	}
-	c.Version = mcpCacheVersion
-	if c.Servers == nil {
-		c.Servers = map[string]MCPServerMetadata{}
+	disk := *c
+	disk.Version = mcpCacheVersion
+	if disk.Servers == nil {
+		disk.Servers = map[string]MCPServerMetadata{}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(c, "", "  ")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".mcp-cache-*")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o600)
+	defer os.Remove(tmp.Name())
+	encoder := json.NewEncoder(tmp)
+	encoder.SetIndent("", "  ")
+	if err := errors.Join(encoder.Encode(disk), tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // HashMCPServerConfig returns a stable hash for cache invalidation.

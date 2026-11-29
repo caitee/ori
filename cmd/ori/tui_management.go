@@ -465,7 +465,7 @@ func (m *interactiveModel) resumeSelectedSession() tea.Cmd {
 	}
 	messages := m.managementSessionMessages(item.Key)
 	if m.dispatcher != nil && m.sessionKey != "" && m.sessionKey != item.Key {
-		m.dispatcher.AbortSession(m.sessionKey)
+		m.dispatcher.LeaveSession(m.sessionKey)
 	}
 	now := time.Now()
 	m.transcript = transcriptFromSessionMessages(messages, now)
@@ -479,6 +479,9 @@ func (m *interactiveModel) resumeSelectedSession() tea.Cmd {
 	m.runtimeStarted = false
 	m.sessionKey = item.Key
 	m.chatID = chatIDForSessionKey(item.Key)
+	if m.setCLIRoute != nil {
+		m.setCLIRoute(item.Key, m.chatID)
+	}
 	m.subscribeRuntimeEvents(item.Key)
 	m.panel = nil
 	m.focus = focusInput

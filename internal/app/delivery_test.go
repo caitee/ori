@@ -4,24 +4,32 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"ori/internal/bus"
 	"ori/internal/config"
+	"ori/internal/cron"
 	"ori/internal/llm"
 	"ori/internal/runtime"
 	"ori/internal/session"
 	"ori/internal/tool"
 )
 
-type reminderProvider struct{}
+type reminderProvider struct {
+	scheduleOnFirstTurn bool
+	calls               *atomic.Int32
+}
 
-func (reminderProvider) Stream(_ context.Context, _ llm.Model, c llm.Context, _ llm.StreamOptions) llm.EventStream {
+func (p reminderProvider) Stream(_ context.Context, _ llm.Model, c llm.Context, _ llm.StreamOptions) llm.EventStream {
+	if p.calls != nil {
+		p.calls.Add(1)
+	}
 	answer := llm.AssistantMessage{StopReason: llm.StopReasonStop}
 	switch last := c.Messages[len(c.Messages)-1].(type) {
 	case llm.UserMessage:
-		if len(c.Messages) == 1 {
+		if p.scheduleOnFirstTurn && len(c.Messages) == 1 {
 			answer.StopReason = llm.StopReasonToolUse
 			answer.Content = []llm.Content{llm.ToolCallContent{ID: "job", Name: "cron", Arguments: map[string]any{"action": "add", "at": time.Now().Add(150 * time.Millisecond).Format(time.RFC3339Nano), "message": "reminder text"}}}
 		} else {
@@ -41,17 +49,21 @@ func TestReminderReturnsToOriginalSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.LLMRegistry.Register("test", reminderProvider{}, "test")
+	a.LLMRegistry.Register("test", reminderProvider{scheduleOnFirstTurn: true}, "test")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if err := a.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer a.Stop()
+	a.SetCLIRoute("custom-thread", "chat")
 	a.Bus.PublishInbound(bus.InboundMessage{Channel: "cli", ChatID: "chat", SessionKey: "custom-thread", Content: "schedule"})
 	for _, want := range []string{"Created job", "due"} {
 		select {
 		case msg := <-a.Bus.ConsumeOutbound():
+			if msg.Receipt != nil {
+				msg.Receipt.Receive(func() error { return nil })
+			}
 			if msg.ChatID != "chat" || !strings.Contains(msg.Content, want) {
 				t.Fatalf("reply %+v, want %q", msg, want)
 			}
@@ -223,4 +235,175 @@ func TestIdleAgentExpiresAndRebuildsFromSession(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestSharedReminderWaitsForItsCLIConversation(t *testing.T) {
+	workspace := t.TempDir()
+	newHost := func() *App {
+		a, err := New(&config.Config{Agents: config.AgentDefaults{Workspace: workspace, Provider: "test", Model: "test"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.LLMRegistry.Register("test", reminderProvider{}, "test")
+		return a
+	}
+	host := newHost()
+	defer host.Stop()
+	owner := newHost()
+	defer owner.Stop()
+	schedule := cron.CronSchedule{Kind: "at", AtMs: time.Now().Add(100 * time.Millisecond).UnixMilli()}
+	for _, key := range []string{"absent", "target"} {
+		_, err := owner.CronService.AddJob(t.Context(), key, schedule, cron.CronPayload{Channel: "cli", To: "chat", SessionKey: key, Message: "reminder"}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A foreign process with the same chat ID cannot take either reminder.
+	host.SetCLIRoute("foreign", "chat")
+	if err := host.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-host.Bus.ConsumeOutbound():
+		t.Fatalf("foreign session received %+v", msg)
+	case <-time.After(250 * time.Millisecond):
+	}
+	jobs, err := owner.CronService.ListJobs(true)
+	if err != nil || len(jobs) != 2 {
+		t.Fatalf("foreign worker consumed a reminder: %v, %v", jobs, err)
+	}
+	owner.SetCLIRoute("target", "chat")
+	if err := owner.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-owner.Bus.ConsumeOutbound():
+		if msg.Receipt != nil {
+			msg.Receipt.Receive(func() error { return nil })
+		}
+		if msg.SessionKey != "target" || msg.Content != "due" {
+			t.Fatalf("wrong target: %+v", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("foreign reminder blocked delivery to its owner")
+	}
+}
+
+type interruptedReminderProvider struct{ started chan struct{} }
+
+func (p interruptedReminderProvider) Stream(ctx context.Context, _ llm.Model, _ llm.Context, _ llm.StreamOptions) llm.EventStream {
+	close(p.started)
+	stream := make(chan llm.StreamEvent)
+	go func() { <-ctx.Done(); close(stream) }()
+	return stream
+}
+
+func TestReminderSurvivesShutdownUntilTargetAcceptsReply(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workspace := t.TempDir()
+	start := func(provider llm.Provider) *App {
+		t.Helper()
+		a, err := New(&config.Config{Agents: config.AgentDefaults{Workspace: workspace, Provider: "test", Model: "test"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.LLMRegistry.Register("test", provider, "test")
+		a.SetCLIRoute("cli:one", "one")
+		if err := a.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	provider := interruptedReminderProvider{started: make(chan struct{})}
+	first := start(provider)
+	job, err := first.CronService.AddJob(t.Context(), "once", cron.CronSchedule{Kind: "at", AtMs: time.Now().Add(75 * time.Millisecond).UnixMilli()}, cron.CronPayload{Channel: "cli", To: "one", Message: "wake up"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-provider.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reminder never started")
+	}
+	first.Stop()
+	var calls atomic.Int32
+	for _, ack := range []bool{false, true} {
+		next := start(reminderProvider{calls: &calls})
+		select {
+		case msg := <-next.Bus.ConsumeOutbound():
+			jobs, err := next.CronService.ListJobs(true)
+			if err != nil || len(jobs) != 1 || jobs[0].ID != job.ID || msg.Content != "due" || msg.Receipt == nil {
+				t.Fatalf("premature completion: %+v, %v, %v", msg, jobs, err)
+			}
+			if ack {
+				msg.Receipt.Receive(func() error { return nil })
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing recovered reminder")
+		}
+		if ack {
+			deadline := time.Now().Add(time.Second)
+			for {
+				jobs, err := next.CronService.ListJobs(true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(jobs) == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("accepted reminder still scheduled")
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		next.Stop()
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("generated the recovered reply %d times", calls.Load())
+	}
+}
+
+func TestReminderBelongsToItsDiscordAccount(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workspace := t.TempDir()
+	host := func(token string) *App {
+		t.Helper()
+		a, err := New(&config.Config{Agents: config.AgentDefaults{Workspace: workspace}, Channels: config.ChannelsConfig{Discord: config.DiscordConfig{Token: token}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	owner, other := host("MTIz.owner-token.old"), host("NDU2.other-token.old")
+	rotated := host("MTIz.owner-token.new")
+	defer rotated.Stop()
+	ctx := bus.WithOrigin(t.Context(), bus.Origin{Channel: "discord", ChatID: "1", SessionKey: "discord:1"})
+	_, err := owner.ToolRegistry.Execute(ctx, "cron", "add", map[string]any{"action": "add", "every_seconds": 60, "message": "private reminder"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := owner.CronService.ListJobs(true)
+	if err != nil || len(jobs) != 1 {
+		t.Fatal(jobs, err)
+	}
+	p := jobs[0].Payload
+	if p.Account == "" || strings.Contains(p.Account, "owner-token") || !owner.canDeliverReminder(p) || !rotated.canDeliverReminder(p) || other.canDeliverReminder(p) {
+		t.Fatalf("wrong account ownership: %+v", p)
+	}
+	p.Account = ""
+	if other.canDeliverReminder(p) {
+		t.Fatal("claimed a legacy reminder without an account")
+	}
+	for _, args := range []map[string]any{{"action": "list"}, {"action": "remove", "job_id": jobs[0].ID}} {
+		result, err := other.ToolRegistry.Execute(ctx, "cron", "other", args, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text := result.Content[0].(llm.TextContent).Text; strings.Contains(text, "private reminder") || strings.Contains(text, "Removed") {
+			t.Fatal(text)
+		}
+	}
+	owner.Stop()
+	other.Stop()
 }

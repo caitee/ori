@@ -11,10 +11,9 @@ type CronSchedule struct {
 
 // CronPayload defines job payload
 type CronPayload struct {
+	Account    string `json:"account,omitempty"`
 	SessionKey string `json:"session_key,omitempty"`
-	Kind       string `json:"kind,omitempty"` // "agent_turn"
 	Message    string `json:"message,omitempty"`
-	Deliver    bool   `json:"deliver,omitempty"`
 	Channel    string `json:"channel,omitempty"`
 	To         string `json:"to,omitempty"`
 }
@@ -29,11 +28,14 @@ type CronRunRecord struct {
 
 // CronJobState represents the current state of a job
 type CronJobState struct {
-	NextRunAtMs *int64          `json:"nextRunAtMs,omitempty"`
-	LastRunAtMs *int64          `json:"lastRunAtMs,omitempty"`
-	LastStatus  string          `json:"lastStatus,omitempty"`
-	LastError   string          `json:"lastError,omitempty"`
-	RunHistory  []CronRunRecord `json:"runHistory,omitempty"`
+	RetryAtMs    int64           `json:"retry_at_ms,omitempty"`
+	RetryDelayMs int64           `json:"retry_delay_ms,omitempty"`
+	DeliveryText string          `json:"delivery_text,omitempty"`
+	NextRunAtMs  *int64          `json:"nextRunAtMs,omitempty"`
+	LastRunAtMs  *int64          `json:"lastRunAtMs,omitempty"`
+	LastStatus   string          `json:"lastStatus,omitempty"`
+	LastError    string          `json:"lastError,omitempty"`
+	RunHistory   []CronRunRecord `json:"runHistory,omitempty"`
 }
 
 // CronJob represents a scheduled job

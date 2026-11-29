@@ -3,6 +3,7 @@ package session
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	"ori/internal/jsonutil"
+
+	"github.com/gofrs/flock"
 )
 
 // SessionStore defines session persistence interface.
@@ -25,6 +28,10 @@ import (
 // compaction, or explicit flushes — but on hot paths prefer AppendMessage,
 // which appends a single JSONL line.
 type SessionStore interface {
+	// LockTurn reserves the transcript across processes until the caller releases it.
+	LockTurn(ctx context.Context, key string) (func(), error)
+	// Revision identifies the current transcript file for idle-agent cache validation.
+	Revision(key string) (os.FileInfo, error)
 	// GetOrCreate returns an independent snapshot, creating a persisted empty session if needed.
 	GetOrCreate(key string) (*Session, error)
 	Save(session *Session) error
@@ -52,6 +59,18 @@ func NewFileSessionStore(sessionsDir string) (SessionStore, error) {
 func (s *fileSessionStore) sessionFile(key string) string {
 	// Fixed-width lowercase names also distinguish keys on case-insensitive filesystems.
 	return filepath.Join(s.sessionsDir, fmt.Sprintf("%x.jsonl", sha256.Sum256([]byte(key))))
+}
+
+func (s *fileSessionStore) LockTurn(ctx context.Context, key string) (func(), error) {
+	lock := flock.New(s.sessionFile(key) + ".lock")
+	if _, err := lock.TryLockContext(ctx, 25*time.Millisecond); err != nil {
+		return nil, err
+	}
+	return func() { _ = lock.Close() }, nil
+}
+
+func (s *fileSessionStore) Revision(key string) (os.FileInfo, error) {
+	return os.Stat(s.sessionFile(key))
 }
 
 func newSession(key string) *Session {

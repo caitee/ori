@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,10 +15,13 @@ import (
 	appcore "ori/internal/app"
 	"ori/internal/bus"
 	"ori/internal/config"
+	"ori/internal/llm"
+	"ori/internal/process"
 	"ori/internal/tool/shell"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/cancelreader"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -25,7 +29,7 @@ import (
 var agentCmd = &cobra.Command{
 	Use:   "agent",
 	Short: "Interact with the agent",
-	Run:   runAgent,
+	RunE:  runAgent,
 }
 
 var (
@@ -60,14 +64,18 @@ func resolveSessionKey(flagValue string) string {
 	return generateSessionKey()
 }
 
-func runAgent(cmd *cobra.Command, args []string) {
-	ctx, cancel := context.WithCancel(context.Background())
+func runAgent(cmd *cobra.Command, args []string) error {
+	// Replaying -m after re-exec would submit the same command indefinitely.
+	if name, _, _ := strings.Cut(agentMessageFlag, " "); name == "/restart" {
+		fmt.Fprintln(cmd.OutOrStdout(), "This single-message session exits after the command. Run ori agent to start an interactive session.")
+		return nil
+	}
+	ctx, cancel := context.WithCancel(cmd.Context())
 	defer cancel()
 
 	cfg, err := config.Load(agentConfigFlag)
 	if err != nil {
-		slog.Error("failed to load config", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("load config: %w", err)
 	}
 
 	if agentWorkspaceFlag != "" {
@@ -76,14 +84,11 @@ func runAgent(cmd *cobra.Command, args []string) {
 
 	app, err := appcore.New(cfg)
 	if err != nil {
-		slog.Error("failed to create app", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("create app: %w", err)
 	}
 	if err := app.Start(ctx); err != nil {
-		slog.Error("failed to start app", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("start app: %w", err)
 	}
-	defer app.Stop()
 
 	sessionKey := resolveSessionKey(agentSessionFlag)
 	chatID := sessionKey
@@ -92,41 +97,63 @@ func runAgent(cmd *cobra.Command, args []string) {
 	}
 
 	if agentMessageFlag != "" {
-		runAgentSingle(ctx, app, sessionKey, chatID)
-		return
+		err := runAgentSingle(ctx, app, sessionKey, chatID)
+		return errors.Join(err, app.Stop()) // A one-shot invocation must never replay its input.
 	}
 	runAgentInteractive(ctx, app, cfg, sessionKey, chatID)
+	if err := app.Stop(); err != nil {
+		return err
+	}
+	select {
+	case <-app.Dispatcher.RestartRequested():
+		return process.Restart()
+	default:
+		return nil
+	}
 }
 
 // runAgentSingle sends one prompt through the dispatcher, waits for the
 // outbound response, and prints it to stdout.
-func runAgentSingle(ctx context.Context, app *appcore.App, sessionKey, chatID string) {
+func runAgentSingle(ctx context.Context, app *appcore.App, sessionKey, chatID string) error {
 	outbound := app.Bus.ConsumeOutbound()
-	// One reader for every prompt, so input typed ahead of a later prompt
-	// stays buffered instead of being lost with a discarded reader.
-	stdin := bufio.NewReader(os.Stdin)
+	input := approvalInput{file: os.Stdin}
+	defer input.close()
 	interactive := term.IsTerminal(int(os.Stdin.Fd()))
 
-	app.Bus.PublishInbound(bus.InboundMessage{
+	if err := app.Bus.SendInbound(ctx, bus.InboundMessage{
 		Channel:    "cli",
 		SenderID:   "user",
 		ChatID:     chatID,
 		Content:    agentMessageFlag,
 		SessionKey: sessionKey,
-	})
+	}); err != nil {
+		return fmt.Errorf("submit prompt: %w", err)
+	}
 
 	for {
 		select {
 		case msg, ok := <-outbound:
 			if !ok {
-				return
+				return errors.New("response queue closed before the prompt finished")
 			}
 			if msg.SessionKey != "" && msg.SessionKey != sessionKey || msg.ChatID != chatID {
 				continue
 			}
 			if prompt, ok := msg.Metadata[bus.OutboundMetadataApproval].(appcore.ApprovalPrompt); ok {
-				answerApproval(app.Approvals, prompt, stdin, os.Stderr, interactive)
+				decision, err := input.ask(ctx, app.Dispatcher.RestartRequested(), prompt, os.Stderr, interactive)
+				if err != nil {
+					return err
+				}
+				resolveApproval(app.Approvals, prompt, decision, os.Stderr)
 				continue
+			}
+			var terminalErr error
+			reason, _ := msg.Metadata["stop_reason"].(string)
+			if reason == string(llm.StopReasonError) || reason == string(llm.StopReasonAborted) {
+				terminalErr = fmt.Errorf("prompt ended with stop reason %s", reason)
+			}
+			if msg.Metadata[bus.OutboundMetadataAgentEventFinal] == true && msg.Reasoning == "" && msg.Content == "" {
+				return terminalErr
 			}
 			fmt.Println()
 			fmt.Println(assistantLabelStyle.Render("ori:"))
@@ -136,19 +163,75 @@ func runAgentSingle(ctx context.Context, app *appcore.App, sessionKey, chatID st
 			}
 			fmt.Print(renderMarkdown(msg.Content))
 			if msg.Metadata[bus.OutboundMetadataToolMessage] != true {
-				return
+				return terminalErr
 			}
 		case <-ctx.Done():
-			return
+			return ctx.Err()
+		case <-app.Dispatcher.RestartRequested():
+			return errors.New("restart interrupted the prompt")
 		}
 	}
 
 }
 
-// answerApproval asks about prompt and resolves it, telling the user when
-// the request expired before the answer arrived.
-func answerApproval(approvals *appcore.CommandApprovals, prompt appcore.ApprovalPrompt, in *bufio.Reader, out io.Writer, interactive bool) {
-	decision := askApproval(prompt, in, out, interactive)
+// Keep buffered, typed-ahead answers across successful prompts. After an
+// interruption a fresh reader prevents a late decision resolving the old request.
+type approvalInput struct {
+	file   *os.File
+	reader cancelreader.CancelReader
+	lines  *bufio.Reader
+}
+
+func (in *approvalInput) close() {
+	if in.reader != nil {
+		in.reader.Close()
+		in.reader = nil
+		in.lines = nil
+	}
+}
+
+func (in *approvalInput) ask(ctx context.Context, restart <-chan struct{}, prompt appcore.ApprovalPrompt, out io.Writer, interactive bool) (shell.ApprovalDecision, error) {
+	if !interactive {
+		return askApproval(prompt, nil, out, false), nil
+	}
+	if in.reader == nil {
+		r, err := cancelreader.NewReader(in.file)
+		if err != nil {
+			return shell.ApprovalDenied, err
+		}
+		in.reader = r
+		in.lines = bufio.NewReader(r)
+	}
+	answers := make(chan shell.ApprovalDecision, 1)
+	go func(lines *bufio.Reader) { answers <- askApproval(prompt, lines, out, true) }(in.lines)
+	var err error
+	select {
+	case answer := <-answers:
+		return answer, nil
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-restart:
+		err = errors.New("restart interrupted the prompt")
+	case <-prompt.Done:
+	}
+	if in.reader.Cancel() {
+		<-answers
+		in.close()
+	} else {
+		// Some console drivers cannot interrupt a read already in progress.
+		// Release its handles when it returns; never let it resolve this prompt.
+		r := in.reader
+		in.reader = nil
+		in.lines = nil
+		go func() { <-answers; r.Close() }()
+		if err == nil {
+			err = errors.New("approval expired while the terminal was waiting for input")
+		}
+	}
+	return shell.ApprovalDenied, err
+}
+
+func resolveApproval(approvals *appcore.CommandApprovals, prompt appcore.ApprovalPrompt, decision shell.ApprovalDecision, out io.Writer) {
 	if !approvals.Resolve(prompt.ID, decision) && decision != shell.ApprovalDenied {
 		fmt.Fprintln(out, "The approval request already expired, so the command did not run.")
 	}
@@ -184,7 +267,10 @@ func runAgentInteractive(ctx context.Context, app *appcore.App, cfg *config.Conf
 	defer restoreLogs()
 
 	model := newInteractiveModel(app.Dispatcher, app.Bus, sessionKey, chatID, renderBanner(cfg, sessionKey))
+	model.setCLIRoute = app.SetCLIRoute
+	app.SetCLIRoute(sessionKey, chatID)
 	p := tea.NewProgram(model, interactiveProgramOptions()...)
+	defer model.shutdown()
 	model.SetProgram(p)
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "interactive mode error:", err)

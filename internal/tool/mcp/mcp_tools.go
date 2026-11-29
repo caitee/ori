@@ -433,9 +433,7 @@ func newMCPDirectToolWithPurpose(
 	}
 }
 
-// IsMCPDirectTool reports whether t is a direct wrapper for one remote MCP
-// tool. Hosts use it to refresh only generated MCP tools.
-func IsMCPDirectTool(t tool.AgentTool) bool {
+func isMCPDirectTool(t tool.AgentTool) bool {
 	_, ok := t.(*mcpDirectTool)
 	return ok
 }

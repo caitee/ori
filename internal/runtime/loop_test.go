@@ -765,3 +765,126 @@ func TestMaxToolIterationsCountsBatches(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentMixedToolExecutionModes(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		agentMode, parallelMode, serialMode tool.ExecutionMode
+	}{
+		{"parallel agent", tool.ExecutionParallel, tool.ExecutionDefault, tool.ExecutionSequential},
+		{"sequential agent", tool.ExecutionSequential, tool.ExecutionParallel, tool.ExecutionDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			started := make(chan string, 4)
+			release := make(map[string]chan struct{})
+			var calls []llm.ToolCallContent
+			var tools []tool.AgentTool
+			names := []string{"first", "second", "serial", "last"}
+			for _, name := range names {
+				mode := tc.parallelMode
+				if name == "serial" {
+					mode = tc.serialMode
+				}
+				gate := make(chan struct{})
+				release[name] = gate
+				tools = append(tools, &fakeTool{name: name, execMode: mode, onExecute: func(map[string]any, tool.UpdateFn) {
+					started <- name
+					select {
+					case <-gate:
+					case <-ctx.Done():
+					}
+				}})
+				calls = append(calls, llm.ToolCallContent{Name: name, ID: name})
+			}
+			stream := &fakeStream{}
+			stream.add(assistantToolUse(calls...)...)
+			stream.add(assistantDone("done")...)
+			agent := newAgent(t, Options{Tools: tools, StreamFn: stream.streamFn(), ToolExecution: tc.agentMode})
+			done := make(chan error, 1)
+			go func() { done <- agent.Prompt(ctx, "run tools") }()
+			next := func() string {
+				t.Helper()
+				select {
+				case name := <-started:
+					return name
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for tool to start")
+					return ""
+				}
+			}
+			pair := []string{next(), next()}
+			slices.Sort(pair)
+			if !slices.Equal(pair, names[:2]) {
+				t.Fatalf("first tools started = %v", pair)
+			}
+			close(release["second"])
+			assertBlocked := func() {
+				t.Helper()
+				select {
+				case name := <-started:
+					t.Fatalf("%s started before the preceding group finished", name)
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+			assertBlocked()
+			close(release["first"])
+			if name := next(); name != "serial" {
+				t.Fatalf("started %s before serial tool", name)
+			}
+			assertBlocked()
+			close(release["serial"])
+			if name := next(); name != "last" {
+				t.Fatalf("last tool = %s", name)
+			}
+			close(release["last"])
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			var results []string
+			for _, message := range agent.State().Messages() {
+				raw, _ := Unwrap(message)
+				if result, ok := raw.(llm.ToolResultMessage); ok {
+					results = append(results, result.ToolCallID)
+				}
+			}
+			if !slices.Equal(results, names) {
+				t.Fatalf("tool result order = %v, want %v", results, names)
+			}
+		})
+	}
+}
+
+func TestAgentListenerOrderAndSubscriptionChanges(t *testing.T) {
+	stream := &fakeStream{}
+	stream.add(assistantDone("done")...)
+	agent := newAgent(t, Options{StreamFn: stream.streamFn()})
+	var calls []string
+	var unsubscribe func()
+	agent.Subscribe(func(event Event) {
+		calls = append(calls, "first")
+		if event.Kind == EventAgentStart {
+			unsubscribe()
+			unsubscribe()
+			agent.Subscribe(func(Event) { calls = append(calls, "late") })
+		}
+	})
+	unsubscribe = agent.Subscribe(func(Event) { calls = append(calls, "removed") })
+	agent.Subscribe(func(Event) { calls = append(calls, "third") })
+	if err := agent.Prompt(t.Context(), "run"); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) < 6 || len(calls)%3 != 0 {
+		t.Fatalf("unexpected notifications: %v", calls)
+	}
+	for offset := 0; offset < len(calls); offset += 3 {
+		want := []string{"first", "third", "late"}
+		if offset == 0 {
+			want = []string{"first", "removed", "third"}
+		}
+		if got := calls[offset : offset+3]; !slices.Equal(got, want) {
+			t.Fatalf("event %d listeners = %v, want %v", offset/3, got, want)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 
@@ -13,6 +14,8 @@ import (
 type Registry interface {
 	Register(t AgentTool)
 	Unregister(name string)
+	// ReplaceMatching atomically removes the selected tools and registers replacements.
+	ReplaceMatching(match func(AgentTool) bool, replacements []AgentTool)
 	Get(name string) (AgentTool, bool)
 	Has(name string) bool
 	All() []AgentTool
@@ -44,6 +47,15 @@ func (r *registry) Unregister(name string) {
 	delete(r.tools, name)
 }
 
+func (r *registry) ReplaceMatching(match func(AgentTool) bool, replacements []AgentTool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	maps.DeleteFunc(r.tools, func(_ string, t AgentTool) bool { return match(t) })
+	for _, t := range replacements {
+		r.tools[t.Name()] = t
+	}
+}
+
 func (r *registry) Get(name string) (AgentTool, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -67,10 +79,11 @@ func (r *registry) All() []AgentTool {
 }
 
 func (r *registry) Definitions() []llm.Tool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]llm.Tool, 0, len(r.tools))
-	for _, t := range r.tools {
+	// A tool can consult its manager while building a schema. Take the tool
+	// snapshot before calling it so publishers can replace tools concurrently.
+	tools := r.All()
+	out := make([]llm.Tool, 0, len(tools))
+	for _, t := range tools {
 		out = append(out, Definition(t))
 	}
 	return out

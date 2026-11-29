@@ -18,7 +18,7 @@ func (m *interactiveModel) tickSpinner() tea.Cmd {
 		return nil
 	}
 	m.tickPending = true
-	delay := 180 * time.Millisecond
+	delay := 100 * time.Millisecond
 	if m.status == "responding" {
 		delay = time.Second
 	}
@@ -49,6 +49,18 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case responseMsg:
 		if (msg.sessionKey != "" && msg.sessionKey != m.sessionKey) || (msg.chatID != "" && msg.chatID != m.chatID) {
+			if msg.receipt != nil {
+				msg.receipt.Receive(func() error { return fmt.Errorf("target CLI session changed") })
+			}
+			return m, nil
+		}
+		if msg.receipt != nil {
+			msg.receipt.Receive(func() error {
+				m.transcript.appendSystemBlock(m.nextBlockID("reminder"), systemLevelInfo, msg.content, time.Now())
+				m.refreshTranscriptViewport()
+				m.viewVersion++
+				return nil
+			})
 			return m, nil
 		}
 		m.mu.Lock()
@@ -83,6 +95,21 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.mu.Lock()
 		m.addApproval(msg.prompt)
+		m.mu.Unlock()
+		if msg.prompt.Done == nil {
+			return m, nil
+		}
+		return m, func() tea.Msg {
+			select {
+			case <-msg.prompt.Done:
+				return approvalFinishedMsg{}
+			case <-m.done:
+				return nil
+			}
+		}
+	case approvalFinishedMsg:
+		m.mu.Lock()
+		m.dropFinishedApprovals()
 		m.mu.Unlock()
 		return m, nil
 

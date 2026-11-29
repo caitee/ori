@@ -47,46 +47,60 @@ type sdkMCPClientFactory struct {
 
 func (f *sdkMCPClientFactory) Connect(ctx context.Context, cfg MCPServerConfig) (MCPClientSession, error) {
 	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "ori", Version: "0.1.0-go"}, nil)
-	if cfg.Transport == "" && cfg.URL != "" && cfg.Command == "" {
-		transport, err := f.transport(cfg, "streamable_http")
-		if err == nil {
-			session, connectErr := client.Connect(ctx, transport, nil)
-			if connectErr == nil {
-				return &sdkMCPClientSession{session: session}, nil
+	connect := func(cfg MCPServerConfig, kind string) (MCPClientSession, error) {
+		transport, err := f.transport(cfg, kind)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := transport.(*sdkmcp.SSEClientTransport); ok {
+			// The opening GET remains the read side of the session. Bound only its handshake.
+			handshake, cancel := context.WithCancel(ctx)
+			timer := time.AfterFunc(transportTimeout(cfg), cancel)
+			session, err := client.Connect(handshake, transport, nil)
+			if !timer.Stop() {
+				err = context.DeadlineExceeded
 			}
-			err = connectErr
+			if err != nil {
+				cancel()
+				if session != nil {
+					_ = session.Close()
+				}
+				return nil, err
+			}
+			return &sdkMCPClientSession{session: session, cancel: cancel}, nil
 		}
-		sseCfg := cfg
-		if !strings.HasSuffix(strings.TrimRight(sseCfg.URL, "/"), "/sse") {
-			sseCfg.URL = strings.TrimRight(sseCfg.URL, "/") + "/sse"
-		}
-		transport, sseErr := f.transport(sseCfg, "sse")
-		if sseErr != nil {
-			return nil, fmt.Errorf("streamable_http failed: %v; sse setup failed: %w", err, sseErr)
-		}
-		session, sseErr := client.Connect(ctx, transport, nil)
-		if sseErr != nil {
-			return nil, fmt.Errorf("streamable_http failed: %v; sse failed: %w", err, sseErr)
+		session, err := client.Connect(ctx, transport, nil)
+		if err != nil {
+			return nil, err
 		}
 		return &sdkMCPClientSession{session: session}, nil
 	}
+	if cfg.Transport != "" || cfg.URL == "" || cfg.Command != "" {
+		return connect(cfg, "")
+	}
+	session, err := connect(cfg, "streamable_http")
+	if err == nil {
+		return session, nil
+	}
+	if !strings.HasSuffix(strings.TrimRight(cfg.URL, "/"), "/sse") {
+		cfg.URL = strings.TrimRight(cfg.URL, "/") + "/sse"
+	}
+	session, sseErr := connect(cfg, "sse")
+	if sseErr != nil {
+		return nil, fmt.Errorf("streamable_http failed: %v; sse failed: %w", err, sseErr)
+	}
+	return session, nil
+}
 
-	transport, err := f.transport(cfg, "")
-	if err != nil {
-		return nil, err
+func transportTimeout(cfg MCPServerConfig) time.Duration {
+	if cfg.Timeout > 0 {
+		return time.Duration(cfg.Timeout) * time.Second
 	}
-	session, err := client.Connect(ctx, transport, nil)
-	if err != nil {
-		return nil, err
-	}
-	return &sdkMCPClientSession{session: session}, nil
+	return 30 * time.Second
 }
 
 func (f *sdkMCPClientFactory) transport(cfg MCPServerConfig, override string) (sdkmcp.Transport, error) {
-	timeout := time.Duration(cfg.Timeout) * time.Second
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
+	timeout := transportTimeout(cfg)
 	httpClient := f.httpClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: timeout}
@@ -131,7 +145,9 @@ func (f *sdkMCPClientFactory) transport(cfg MCPServerConfig, override string) (s
 		if cfg.URL == "" {
 			return nil, fmt.Errorf("sse MCP server requires url")
 		}
-		return &sdkmcp.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
+		streamClient := *httpClient
+		streamClient.Timeout = 0
+		return &sdkmcp.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: &streamClient}, nil
 	default:
 		return nil, fmt.Errorf("unsupported MCP transport: %s", transport)
 	}
@@ -155,6 +171,7 @@ func (rt headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 }
 
 type sdkMCPClientSession struct {
+	cancel  context.CancelFunc
 	session *sdkmcp.ClientSession
 }
 
@@ -280,8 +297,13 @@ func (s *sdkMCPClientSession) GetPrompt(ctx context.Context, name string, args m
 }
 
 func (s *sdkMCPClientSession) Close() error {
+	if s.cancel != nil {
+		defer s.cancel()
+	}
 	return s.session.Close()
 }
+
+func (s *sdkMCPClientSession) Wait() error { return s.session.Wait() }
 
 func callToolResult(res *sdkmcp.CallToolResult) MCPCallResult {
 	if res == nil {

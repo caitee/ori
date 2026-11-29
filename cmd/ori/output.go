@@ -147,8 +147,8 @@ func getReasoningRenderer() *glamour.TermRenderer {
 // reasoning is visually distinct from the final answer, while still getting proper
 // markdown formatting (lists, code blocks, headings, etc.).
 func renderReasoningMarkdown(content string) string {
-	if content == "" {
-		return ""
+	if !agentMarkdownFlag || content == "" {
+		return content
 	}
 	content = preprocessMath(content)
 	renderer := getReasoningRenderer()
@@ -198,8 +198,8 @@ func preprocessMath(content string) string {
 
 // renderMarkdown renders markdown content using glamour
 func renderMarkdown(content string) string {
-	if content == "" {
-		return ""
+	if !agentMarkdownFlag || content == "" {
+		return content
 	}
 	content = preprocessMath(content)
 	renderer := getMarkdownRenderer()

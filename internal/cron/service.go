@@ -1,12 +1,14 @@
 package cron
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,26 +16,30 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/robfig/cron/v3"
 )
 
 const maxRunHistory = 20
+const maxConcurrentDeliveries = 8
 
 // CronService owns the reminder store and a single timer worker.
 type CronService struct {
-	storePath string
-	onJob     func(context.Context, *CronJob) error
-	mu        sync.Mutex
-	store     *CronStore
-	mtime     time.Time
-	wake      chan struct{}
-	cancel    context.CancelFunc
-	done      chan struct{}
+	canDeliver func(CronPayload) bool
+	storePath  string
+	prepare    func(context.Context, *CronJob) (string, error)
+	onJob      func(context.Context, *CronJob) error
+	mu         sync.Mutex
+	store      *CronStore
+	storeFile  os.FileInfo
+	wake       chan struct{}
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
 // NewCronService constructs a scheduler. Start enables delivery of due jobs.
-func NewCronService(path string, onJob func(context.Context, *CronJob) error) *CronService {
-	return &CronService{storePath: path, onJob: onJob, wake: make(chan struct{}, 1)}
+func NewCronService(path string, canDeliver func(CronPayload) bool, prepare func(context.Context, *CronJob) (string, error), onJob func(context.Context, *CronJob) error) *CronService {
+	return &CronService{storePath: path, canDeliver: canDeliver, prepare: prepare, onJob: onJob, wake: make(chan struct{}, 1)}
 }
 
 func nextRun(s CronSchedule, now time.Time) (int64, error) {
@@ -99,119 +105,118 @@ func (s *CronService) Stop() {
 }
 func (s *CronService) run(ctx context.Context, done chan struct{}) {
 	defer func() { s.mu.Lock(); s.cancel = nil; close(done); s.mu.Unlock() }()
+	var deliveries sync.WaitGroup
+	defer deliveries.Wait()
+	active := make(map[string]bool)
+	finished := make(chan string)
 	for ctx.Err() == nil {
-		s.mu.Lock()
-		next := s.nextWakeLocked()
-		s.mu.Unlock()
-		var timer *time.Timer
-		var tick <-chan time.Time
-		if next != nil {
-			timer = time.NewTimer(time.Until(time.UnixMilli(*next)))
-			tick = timer.C
+		due, wait, err := s.schedule(active)
+		if err != nil {
+			slog.Error("cron scheduler", "error", err)
+			wait = time.Second
 		}
-		select {
-		case <-ctx.Done():
-		case <-s.wake:
-		case <-tick:
-			if ctx.Err() == nil {
-				if err := s.fireDue(ctx); err != nil {
-					slog.Error("cron delivery", "error", err)
-					retry := time.NewTimer(time.Second)
+		for _, job := range due {
+			key := job.Payload.conversationKey()
+			active[key] = true
+			deliveries.Add(1)
+			go func() {
+				defer deliveries.Done()
+				if err := s.fireDue(ctx, job); err != nil && ctx.Err() == nil {
+					slog.Error("deliver reminder", "job", job.ID, "error", err)
 					select {
 					case <-ctx.Done():
-					case <-retry.C:
+						return
+					case <-time.After(time.Second):
 					}
-					retry.Stop()
 				}
-			}
+				select {
+				case finished <- key:
+				case <-ctx.Done():
+				}
+			}()
 		}
-		if timer != nil {
-			timer.Stop()
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+		case key := <-finished:
+			delete(active, key)
+		case <-s.wake:
+		case <-timer.C:
 		}
+		timer.Stop()
 	}
-}
-func (s *CronService) nextWakeLocked() *int64 {
-	var earliest *int64
-	for _, j := range s.store.Jobs {
-		if n := j.State.NextRunAtMs; j.Enabled && n != nil && (earliest == nil || *n < *earliest) {
-			earliest = n
-		}
-	}
-	return earliest
 }
 
-// Deliver one due job at a time. The next loop immediately wakes for other
-// overdue jobs. A failed handoff leaves the reminder eligible for retry.
-func (s *CronService) fireDue(ctx context.Context) error {
-	s.mu.Lock()
-	if err := s.loadLocked(); err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	var job *CronJob
-	now := time.Now().UnixMilli()
-	for _, j := range s.store.Jobs {
-		if j.Enabled && j.State.NextRunAtMs != nil && *j.State.NextRunAtMs <= now {
-			job = cloneJob(j)
-			break
-		}
-	}
-	s.mu.Unlock()
-	if job == nil {
-		return nil
-	}
-	if s.onJob == nil {
-		return fmt.Errorf("reminder delivery is unavailable")
-	}
-	if err := s.onJob(ctx, job); err != nil {
-		return err
-	}
+// schedule snapshots due occurrences. Other conversations can continue while
+// delivery waits for a model, a channel, or acknowledgment from the CLI.
+func (s *CronService) schedule(active map[string]bool) ([]*CronJob, time.Duration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.loadLocked(); err != nil {
-		return err
+	wait := time.Duration(math.MaxInt64)
+	if s.storePath != "" {
+		wait = time.Second
+		if err := s.loadLocked(); err != nil {
+			return nil, wait, err
+		}
 	}
-	for i, current := range s.store.Jobs {
-		if current.ID != job.ID {
+	if len(active) >= maxConcurrentDeliveries {
+		return nil, wait, nil
+	}
+	busy := make(map[string]bool, maxConcurrentDeliveries)
+	for key := range active {
+		busy[key] = true
+	}
+	now := time.Now()
+	var due []*CronJob
+	for _, j := range s.store.Jobs {
+		if !j.Enabled || j.State.NextRunAtMs == nil {
 			continue
 		}
-		jobs := slices.Clone(s.store.Jobs)
-		updated := afterRun(current, time.Now())
-		if updated == nil {
-			jobs = slices.Delete(jobs, i, i+1)
-		} else {
-			jobs[i] = updated
+		key := j.Payload.conversationKey()
+		if busy[key] {
+			continue
 		}
-		return s.saveLocked(jobs)
+		delay := time.UnixMilli(max(*j.State.NextRunAtMs, j.State.RetryAtMs)).Sub(now)
+		if delay <= 0 {
+			if !s.deliverable(j) {
+				// Any host can finish bookkeeping for a previously accepted delivery.
+				if s.storePath == "" {
+					continue
+				}
+				if _, err := os.Stat(s.occurrencePath(j) + ".receipt"); errors.Is(err, os.ErrNotExist) {
+					continue
+				} else if err != nil {
+					return nil, wait, err
+				}
+			}
+			busy[key] = true
+			due = append(due, cloneJob(j))
+			if len(busy) == maxConcurrentDeliveries {
+				break
+			}
+		} else {
+			wait = min(wait, delay)
+		}
 	}
-	return nil
+	return due, wait, nil
 }
-func afterRun(j *CronJob, now time.Time) *CronJob {
-	if j.Schedule.Kind == "at" && j.DeleteAfterRun {
-		return nil
-	}
-	updated := *j
-	ms := now.UnixMilli()
-	updated.UpdatedAtMs = ms
-	updated.State.LastRunAtMs = &ms
-	updated.State.LastStatus = "ok"
-	history := append(slices.Clone(j.State.RunHistory), CronRunRecord{RunAtMs: ms, Status: "ok"})
-	updated.State.RunHistory = history[max(0, len(history)-maxRunHistory):]
-	next, err := nextRun(j.Schedule, now)
-	if err != nil {
-		updated.Enabled = false
-		updated.State.NextRunAtMs = nil
-	} else {
-		updated.State.NextRunAtMs = &next
-	}
-	return &updated
+
+func (p CronPayload) conversationKey() string {
+	return cmp.Or(p.SessionKey, p.Channel+":"+p.To)
+}
+
+func (s *CronService) deliverable(j *CronJob) bool {
+	return j.Enabled && (s.canDeliver == nil || s.canDeliver(j.Payload))
 }
 
 // AddJob commits a reminder before acknowledging it to the caller.
-func (s *CronService) AddJob(name string, schedule CronSchedule, payload CronPayload, deleteAfterRun bool) (*CronJob, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.loadLocked(); err != nil {
+func (s *CronService) AddJob(ctx context.Context, name string, schedule CronSchedule, payload CronPayload, deleteAfterRun bool) (*CronJob, error) {
+	unlock, err := s.lockForUpdate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	now := time.Now()
@@ -264,26 +269,70 @@ func (s *CronService) ListJobs(includeDisabled bool) ([]*CronJob, error) {
 }
 
 // RemoveJob removes a reminder only if it belongs to the requesting conversation.
-func (s *CronService) RemoveJob(id string, owns func(CronPayload) bool) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.loadLocked(); err != nil {
+func (s *CronService) RemoveJob(ctx context.Context, id string, owns func(CronPayload) bool) (bool, error) {
+	unlock, err := s.lockForUpdate(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	for i, j := range s.store.Jobs {
 		if j.ID == id && owns(j.Payload) {
-			err := s.saveLocked(slices.Delete(slices.Clone(s.store.Jobs), i, i+1))
-			return err == nil, err
+			if err := s.saveLocked(slices.Delete(slices.Clone(s.store.Jobs), i, i+1)); err != nil {
+				return false, err
+			}
+			if s.storePath != "" && j.State.NextRunAtMs != nil {
+				removeOccurrenceFiles(s.occurrencePath(j))
+			}
+			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// lockForUpdate holds the process and workspace locks across the entire
+// read-modify-rename operation. The sibling lock survives store replacement.
+func (s *CronService) lockForUpdate(ctx context.Context) (func(), error) {
+	var lock *flock.Flock
+	if s.storePath != "" {
+		if err := os.MkdirAll(filepath.Dir(s.storePath), 0700); err != nil {
+			return nil, err
+		}
+		lock = flock.New(s.storePath + ".lock")
+		// Commit a completed handoff even during shutdown if the lock is
+		// immediately available. Only waiting for another writer needs cancellation.
+		locked, err := lock.TryLock()
+		if err != nil {
+			return nil, err
+		}
+		if !locked {
+			if _, err := lock.TryLockContext(ctx, 25*time.Millisecond); err != nil {
+				return nil, err
+			}
+		}
+	}
+	s.mu.Lock()
+	unlock := func() {
+		s.mu.Unlock()
+		if lock != nil {
+			lock.Close()
+		}
+	}
+	s.storeFile = nil
+	if err := s.loadLocked(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
 }
 
 func (s *CronService) loadLocked() error {
 	if s.storePath != "" {
 		info, err := os.Stat(s.storePath)
 		if err == nil {
-			if s.store != nil && info.ModTime().Equal(s.mtime) {
+			if s.storeFile != nil && os.SameFile(info, s.storeFile) && info.ModTime().Equal(s.storeFile.ModTime()) {
 				return nil
 			}
 			data, err := os.ReadFile(s.storePath)
@@ -300,7 +349,7 @@ func (s *CronService) loadLocked() error {
 				}
 			}
 			s.store = &store
-			s.mtime = info.ModTime()
+			s.storeFile = info
 			return nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
@@ -310,33 +359,18 @@ func (s *CronService) loadLocked() error {
 		return nil
 	}
 	s.store = &CronStore{Version: 1}
+	s.storeFile = nil
 	return nil
 }
 
 func (s *CronService) saveLocked(jobs []*CronJob) error {
 	store := &CronStore{Version: 1, Jobs: jobs}
 	if s.storePath != "" {
-		dir := filepath.Dir(s.storePath)
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return err
-		}
-		f, err := os.CreateTemp(dir, ".jobs-*")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(f.Name())
-		err = json.NewEncoder(f).Encode(store)
-		if err == nil {
-			err = f.Sync()
-		}
-		if err = errors.Join(err, f.Close()); err != nil {
-			return err
-		}
-		if err = os.Rename(f.Name(), s.storePath); err != nil {
+		if err := writeJSON(s.storePath, store); err != nil {
 			return err
 		}
 		if info, err := os.Stat(s.storePath); err == nil {
-			s.mtime = info.ModTime()
+			s.storeFile = info
 		}
 	}
 	s.store = store
@@ -345,4 +379,21 @@ func (s *CronService) saveLocked(jobs []*CronJob) error {
 	default:
 	}
 	return nil
+}
+
+// writeJSON replaces a complete file on the same filesystem.
+func writeJSON(path string, value any) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".cron-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = json.NewEncoder(f).Encode(value)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }

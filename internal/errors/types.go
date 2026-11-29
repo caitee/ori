@@ -8,6 +8,7 @@ const (
 	CategoryTool     Category = "tool"
 	CategoryRuntime  Category = "runtime"
 	CategoryConfig   Category = "config"
+	CategoryChannel  Category = "channel"
 )
 
 // Severity describes the impact level of an error.

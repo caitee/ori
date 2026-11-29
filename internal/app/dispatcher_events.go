@@ -55,9 +55,11 @@ func (f *finalCollector) Result() (string, string, llm.StopReason, string) {
 
 // transcriptPersister commits completed messages in runtime order, including steering inputs.
 type transcriptPersister struct {
-	key   string
-	err   error
-	store session.SessionStore
+	occurrence string
+	staged     *session.Session
+	key        string
+	err        error
+	store      session.SessionStore
 }
 
 func newTranscriptPersister(key string, store session.SessionStore) *transcriptPersister {
@@ -91,9 +93,30 @@ func (p *transcriptPersister) handle(e runtime.Event) {
 }
 
 func (p *transcriptPersister) append(msg session.Message) {
+	if p.staged != nil {
+		// Before the first tool, a failed reminder attempt has no side effects.
+		// Keep its input private until a successful response or the tool checkpoint.
+		if msg.Role == "assistant" && msg.StopReason != string(llm.StopReasonToolUse) && msg.StopReason != string(llm.StopReasonError) && msg.StopReason != string(llm.StopReasonAborted) {
+			msg.ReminderOccurrence = p.occurrence
+		}
+		p.staged.Messages = append(p.staged.Messages, msg)
+		return
+	}
 	if p.err == nil {
 		p.err = p.store.AppendMessage(p.key, msg)
 	}
+}
+
+// commit publishes the staged reminder prefix atomically, then uses ordinary
+// per-message persistence for tool results and the rest of the conversation.
+func (p *transcriptPersister) commit() error {
+	if p.staged != nil && p.err == nil {
+		p.err = p.store.Save(p.staged)
+		if p.err == nil {
+			p.staged = nil
+		}
+	}
+	return p.err
 }
 
 // ExtractFinalAssistant scans the run's new messages backwards for the last

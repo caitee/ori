@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"ori/internal/bus"
@@ -15,6 +16,20 @@ import (
 
 // runTurn owns the reserved session until the agent consumes all accepted inputs.
 func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.OutboundMessage, error) {
+	unlock, err := d.sessionStore.LockTurn(run.ctx, inbound.SessionKey)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return d.runLockedTurn(run, inbound, nil)
+}
+
+type reminderTurn struct {
+	occurrence string
+	checkpoint func() error
+}
+
+func (d *Dispatcher) runLockedTurn(run *activeRun, inbound bus.InboundMessage, reminder *reminderTurn) (*bus.OutboundMessage, error) {
 	ctx := bus.WithOrigin(run.ctx, bus.Origin{Channel: inbound.Channel, ChatID: inbound.ChatID, SessionKey: inbound.SessionKey, SenderID: inbound.SenderID})
 	settings := d.settings.Load()
 	enabled := settings.EnableReasoning
@@ -24,10 +39,40 @@ func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.O
 	tools := d.toolsForTurn(inbound.Content)
 	cached := d.takeIdleAgent(inbound.SessionKey)
 	var a *runtime.Agent
-	if cached == nil || cached.settings != settings {
+	if reminder == nil && cached != nil && cached.settings == settings {
+		current, err := d.sessionStore.Revision(inbound.SessionKey)
+		if err == nil && os.SameFile(current, cached.revision) && current.Size() == cached.revision.Size() && current.ModTime().Equal(cached.revision.ModTime()) {
+			a = cached.agent
+		}
+	}
+	persister := newTranscriptPersister(inbound.SessionKey, d.sessionStore)
+	if a == nil {
 		sess, err := d.sessionStore.GetOrCreate(inbound.SessionKey)
 		if err != nil {
 			return nil, err
+		}
+		var beforeTool runtime.BeforeToolCall
+		if reminder != nil {
+			persister.occurrence = reminder.occurrence
+			// A completed transcript may already be durable if the host stopped
+			// before cron saved its reply. Recover it without another model call.
+			for i := len(sess.Messages) - 1; i >= 0; i-- {
+				m := sess.Messages[i]
+				if m.ReminderOccurrence == reminder.occurrence {
+					text, _ := ExtractFinalAssistant(messagesFromSession(&session.Session{Messages: []session.Message{m}}))
+					return &bus.OutboundMessage{Content: text}, nil
+				}
+			}
+			persister.staged = sess
+			beforeTool = func(ctx context.Context, _ runtime.BeforeToolCallContext) (*runtime.BeforeToolCallResult, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if err := reminder.checkpoint(); err != nil {
+					return nil, err
+				}
+				return nil, persister.commit()
+			}
 		}
 		a, err = runtime.New(runtime.Options{
 			SystemPrompt:      settings.SystemPrompt,
@@ -37,6 +82,7 @@ func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.O
 			MaxToolIterations: settings.MaxToolIterations,
 			Tools:             tools,
 			StreamFn:          settings.StreamFn,
+			BeforeToolCall:    beforeTool,
 			ThinkingLevel:     settings.thinkingLevel(enabled),
 			TransformContext:  settings.TransformContext,
 			SessionID:         inbound.SessionKey,
@@ -46,7 +92,6 @@ func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.O
 			return nil, err
 		}
 	} else {
-		a = cached.agent
 		a.State().SetTools(tools)
 		a.State().SetThinkingLevel(settings.thinkingLevel(enabled))
 	}
@@ -56,7 +101,6 @@ func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.O
 	unsubFinal := a.Subscribe(final.handle)
 	defer unsubFinal()
 
-	persister := newTranscriptPersister(inbound.SessionKey, d.sessionStore)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	unsubPersist := a.Subscribe(func(e runtime.Event) {
@@ -67,13 +111,15 @@ func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.O
 	})
 	defer unsubPersist()
 
-	unsubFanout := a.Subscribe(func(e runtime.Event) {
-		if e.SessionID == "" {
-			e.SessionID = inbound.SessionKey
-		}
-		d.fanoutRuntimeEvent(e)
-	})
-	defer unsubFanout()
+	if reminder == nil {
+		unsubFanout := a.Subscribe(func(e runtime.Event) {
+			if e.SessionID == "" {
+				e.SessionID = inbound.SessionKey
+			}
+			d.fanoutRuntimeEvent(e)
+		})
+		defer unsubFanout()
+	}
 
 	prompts := []runtime.AgentMessage{userPrompt(inbound)}
 	d.mu.Lock()
@@ -96,9 +142,6 @@ func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.O
 			}
 			run.accepting = false
 			run.agent = nil
-			if promptErr == nil && persister.err == nil {
-				run.reusable = &sessionAgent{agent: a, settings: settings}
-			}
 			d.mu.Unlock()
 			break
 		}
@@ -114,8 +157,18 @@ func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.O
 	if promptErr != nil {
 		return nil, promptErr
 	}
+	if err := persister.commit(); err != nil {
+		return nil, fmt.Errorf("save session transcript: %w", err)
+	}
 
-	if finalText == "" && finalReasoning == "" {
+	if reminder == nil {
+		if revision, err := d.sessionStore.Revision(inbound.SessionKey); err == nil {
+			run.reusable = &sessionAgent{agent: a, settings: settings, revision: revision}
+		}
+	}
+
+	// The local CLI also consumes empty terminal replies as completion signals.
+	if inbound.Channel != "cli" && finalText == "" && finalReasoning == "" {
 		return nil, nil
 	}
 	metadata := map[string]any{bus.OutboundMetadataAgentEventFinal: true, bus.OutboundMetadataPromptTime: inbound.Timestamp}
@@ -192,6 +245,7 @@ func (s *AgentSettings) thinkingLevel(enabled bool) string {
 }
 
 type sessionAgent struct {
+	revision os.FileInfo
 	timer    *time.Timer
 	expires  time.Time
 	agent    *runtime.Agent
