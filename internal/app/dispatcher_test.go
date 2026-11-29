@@ -18,7 +18,7 @@ import (
 	"ori/internal/session"
 	"ori/internal/skills"
 	"ori/internal/tool"
-	"ori/internal/tools/mcp"
+	"ori/internal/tool/mcp"
 )
 
 // fakeStream returns a scripted stream that replies with fixed text.

@@ -11,7 +11,7 @@ import (
 	"ori/internal/llm"
 	"ori/internal/skills"
 	"ori/internal/tool"
-	"ori/internal/tools/mcp"
+	"ori/internal/tool/mcp"
 )
 
 func TestManagementToggleSkillPersistsAndAppliesVisibility(t *testing.T) {

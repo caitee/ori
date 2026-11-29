@@ -11,5 +11,5 @@
 // plus a Terminate hint that can early-exit the agent loop.
 //
 // Registry keeps tools addressable by name and enforces schema validation.
-// Built-in tools live under internal/tools.
+// Built-in tools live in subpackages of internal/tool.
 package tool

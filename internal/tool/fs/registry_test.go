@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"ori/internal/tool"
-	"ori/internal/tools/tooltest"
+	"ori/internal/tool/tooltest"
 )
 
 func TestFileToolsThroughRegistry(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"ori/internal/bus"
 	"ori/internal/cron"
 	"ori/internal/tool"
-	"ori/internal/tools/tooltest"
+	"ori/internal/tool/tooltest"
 )
 
 func TestCronIntervalAfterArgumentValidation(t *testing.T) {

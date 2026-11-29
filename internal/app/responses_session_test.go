@@ -20,7 +20,7 @@ import (
 	"ori/internal/runtime"
 	"ori/internal/session"
 	"ori/internal/tool"
-	"ori/internal/tools/fs"
+	"ori/internal/tool/fs"
 )
 
 func TestResponsesMixedItemsAndResume(t *testing.T) {

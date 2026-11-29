@@ -45,7 +45,7 @@ entry → app → runtime → llm / tool / bus
 
 Implementations wired by app:
   internal/llm/protocol → internal/llm
-  internal/tools        → internal/tool
+  internal/tool/*       → internal/tool
 
 Shared primitives (no runtime dependency):
 ┌──────────────────────────────────────────────────────────────────┐
@@ -232,7 +232,7 @@ Helper predicates (`IsContextOverflow`, `IsAPIKeyMissing`, `IsToolExecutionTimeo
 ## Migration boundaries
 
 - Add provider wire formats to `internal/llm/protocol`. Keep shared streaming types and the connection registry in `internal/llm`.
-- Keep the tool contract, schema validation and registry in `internal/tool`. Implement stock tools in the `fs`, `web`, `shell`, `cron`, `message`, `mcp` and `spawn` subpackages of `internal/tools`.
+- Keep the tool contract, schema validation and registry in `internal/tool`. Implement stock tools in the `fs`, `web`, `shell`, `cron`, `message`, `mcp` and `spawn` subpackages of `internal/tool`.
 - `internal/runtime` should not absorb provider-specific or tool-specific branching. Express those differences through stream adapters, tool implementations, and hooks.
 
 ## Why this structure

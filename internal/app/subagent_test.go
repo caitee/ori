@@ -13,8 +13,8 @@ import (
 	"ori/internal/config"
 	"ori/internal/llm"
 	"ori/internal/tool"
-	"ori/internal/tools/mcp"
-	"ori/internal/tools/spawn"
+	"ori/internal/tool/mcp"
+	"ori/internal/tool/spawn"
 )
 
 type completionBus struct {

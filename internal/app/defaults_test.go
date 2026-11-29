@@ -13,7 +13,7 @@ import (
 	"ori/internal/config"
 	"ori/internal/llm"
 	"ori/internal/llm/protocol"
-	"ori/internal/tools/mcp"
+	"ori/internal/tool/mcp"
 )
 
 func TestProvidersRegisterDirectlyToLLMRegistry(t *testing.T) {

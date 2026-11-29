@@ -12,7 +12,7 @@ Ori 的 MCP 能力是默认工具插件，不是 `internal/runtime` 的特殊分
 cmd/ori, cmd/gateway
   -> internal/app/defaults.go
       -> tool.mcp plugin
-          -> internal/tools/MCPManager
+          -> internal/tool/mcp.MCPManager
               -> official MCP Go SDK client sessions
           -> internal/tool.Registry
               -> mcp proxy tool

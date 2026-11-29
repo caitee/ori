@@ -9,12 +9,12 @@ import (
 	"ori/internal/llm"
 	"ori/internal/llm/protocol"
 	"ori/internal/skills"
-	"ori/internal/tools/cron"
-	"ori/internal/tools/fs"
-	"ori/internal/tools/mcp"
-	"ori/internal/tools/message"
-	"ori/internal/tools/shell"
-	"ori/internal/tools/web"
+	"ori/internal/tool/cron"
+	"ori/internal/tool/fs"
+	"ori/internal/tool/mcp"
+	"ori/internal/tool/message"
+	"ori/internal/tool/shell"
+	"ori/internal/tool/web"
 )
 
 func (a *App) configureDefaults() error {

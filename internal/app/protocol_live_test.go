@@ -15,7 +15,7 @@ import (
 	"ori/internal/runtime"
 	"ori/internal/session"
 	"ori/internal/tool"
-	"ori/internal/tools/fs"
+	"ori/internal/tool/fs"
 )
 
 // TestLiveProtocolSession is opt-in. Only a synthetic fixture and a read tool

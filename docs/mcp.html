@@ -140,12 +140,12 @@ footer { justify-content:space-between; border-top:1px solid var(--line); paddin
 <details class="routing" id="ori-source"><summary>对照 Ori 源码，看一次查询怎样发出去</summary>
 <p>假设在 Ori 配了名叫 <code>calendar</code> 的服务，它提供 <code>list_events</code>。这个工具直接提供给模型时，名字是 <code>mcp_calendar_list_events</code>。</p>
 <ol>
-<li><strong>建连接。</strong> <code>sdkMCPClientFactory.Connect</code> 调用 <code>sdkmcp.NewClient</code> 建客户端，再连接这个服务。管理器按服务名保存会话，之后可以复用。<a href="../internal/tools/mcp_sdk.go">mcp_sdk.go 第 49 行</a></li>
-<li><strong>记住工具来自哪。</strong> 拿到工具清单后，Ori 把服务名写进每项工具的资料。直接提供给模型时，<code>mcpDirectTool</code> 同时保存模型看到的名字、服务名和远端工具原名。<a href="../internal/tools/mcp_manager.go">mcp_manager.go 第 753 行</a> · <a href="../internal/tools/mcp_tools.go">mcp_tools.go 第 428 行</a></li>
-<li><strong>按模型的选择执行。</strong> 运行时用 <code>toolIndex[call.Name]</code> 找到那个工具对象并执行。对象把已存好的 <code>calendar</code> 和 <code>list_events</code> 交给管理器。<a href="../internal/runtime/tool_batch.go">tool_batch.go 第 49、74 行</a> · <a href="../internal/tools/mcp_tools.go">mcp_tools.go 第 466 行</a></li>
-<li><strong>发请求。</strong> 管理器取出 <code>calendar</code> 的会话；SDK 适配代码调用 <code>s.session.CallTool</code>，传入 <code>list_events</code> 和日期。Go SDK 把它发成 <code>tools/call</code>。<a href="../internal/tools/mcp_manager.go">mcp_manager.go 第 424 行</a> · <a href="../internal/tools/mcp_sdk.go">mcp_sdk.go 第 199 行</a></li>
+<li><strong>建连接。</strong> <code>sdkMCPClientFactory.Connect</code> 调用 <code>sdkmcp.NewClient</code> 建客户端，再连接这个服务。管理器按服务名保存会话，之后可以复用。<a href="../internal/tool/mcp/mcp_sdk.go">mcp_sdk.go 第 49 行</a></li>
+<li><strong>记住工具来自哪。</strong> 拿到工具清单后，Ori 把服务名写进每项工具的资料。直接提供给模型时，<code>mcpDirectTool</code> 同时保存模型看到的名字、服务名和远端工具原名。<a href="../internal/tool/mcp/mcp_manager.go">mcp_manager.go 第 753 行</a> · <a href="../internal/tool/mcp/mcp_tools.go">mcp_tools.go 第 428 行</a></li>
+<li><strong>按模型的选择执行。</strong> 运行时用 <code>toolIndex[call.Name]</code> 找到那个工具对象并执行。对象把已存好的 <code>calendar</code> 和 <code>list_events</code> 交给管理器。<a href="../internal/runtime/tool_batch.go">tool_batch.go 第 49、74 行</a> · <a href="../internal/tool/mcp/mcp_tools.go">mcp_tools.go 第 466 行</a></li>
+<li><strong>发请求。</strong> 管理器取出 <code>calendar</code> 的会话；SDK 适配代码调用 <code>s.session.CallTool</code>，传入 <code>list_events</code> 和日期。Go SDK 把它发成 <code>tools/call</code>。<a href="../internal/tool/mcp/mcp_manager.go">mcp_manager.go 第 424 行</a> · <a href="../internal/tool/mcp/mcp_sdk.go">mcp_sdk.go 第 199 行</a></li>
 </ol>
-<p>Ori 还提供通用工具 <code>mcp_call</code>。模型用这个入口时，直接填 <code>server</code>、<code>tool</code>、<code>arguments</code>，之后也走同一个管理器。<a href="../internal/tools/mcp_tools.go">mcp_tools.go 第 175 行</a></p>
+<p>Ori 还提供通用工具 <code>mcp_call</code>。模型用这个入口时，直接填 <code>server</code>、<code>tool</code>、<code>arguments</code>，之后也走同一个管理器。<a href="../internal/tool/mcp/mcp_tools.go">mcp_tools.go 第 175 行</a></p>
 </details>
 </section>
 <section class="board" aria-labelledby="demo">

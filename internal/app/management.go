@@ -16,7 +16,7 @@ import (
 	"ori/internal/session"
 	"ori/internal/skills"
 	"ori/internal/tool"
-	"ori/internal/tools/mcp"
+	"ori/internal/tool/mcp"
 )
 
 const (

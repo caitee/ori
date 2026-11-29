@@ -30,7 +30,7 @@ import (
 	"ori/internal/session"
 	"ori/internal/skills"
 	"ori/internal/tool"
-	"ori/internal/tools/mcp"
+	"ori/internal/tool/mcp"
 )
 
 // Dispatcher is the glue between bus-driven inputs and a runtime.Agent.

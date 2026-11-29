@@ -6,7 +6,7 @@ import (
 
 	"ori/internal/bus"
 	"ori/internal/tool"
-	"ori/internal/tools/tooltest"
+	"ori/internal/tool/tooltest"
 )
 
 func TestMessageToolResult(t *testing.T) {

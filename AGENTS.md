@@ -11,7 +11,7 @@ Ori is a Go personal AI assistant framework. It is organized as a layered agent 
 - `internal/runtime` owns the provider-agnostic agent loop, state, queues, typed runtime events, and hooks.
 - `internal/llm` is the canonical streaming provider abstraction: `Model`, `Context`, `Message`, `StreamEvent`, `StreamFn`, and registry.
 - `internal/tool` is the canonical tool contract and registry surface: `tool.AgentTool`, schemas, execution modes, and results.
-- `internal/llm/protocol` implements provider wire protocols. `internal/tools` contains stock implementations of `tool.AgentTool`.
+- `internal/llm/protocol` implements provider wire protocols. Subpackages of `internal/tool` contain stock implementations of `tool.AgentTool`.
 - `internal/bus` and `internal/errors` are shared primitives. Keep them independent of runtime and app concerns.
 - `internal/channels`, `internal/cron`, `internal/session`, `internal/skills`, and `internal/config` provide integrations around the runtime.
 

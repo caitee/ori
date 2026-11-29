@@ -20,9 +20,9 @@ import (
 	"ori/internal/session"
 	"ori/internal/skills"
 	"ori/internal/tool"
-	"ori/internal/tools/fs"
-	"ori/internal/tools/mcp"
-	"ori/internal/tools/spawn"
+	"ori/internal/tool/fs"
+	"ori/internal/tool/mcp"
+	"ori/internal/tool/spawn"
 )
 
 // App is the top-level container. It owns shared infrastructure

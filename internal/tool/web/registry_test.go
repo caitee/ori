@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"ori/internal/tools/tooltest"
+	"ori/internal/tool/tooltest"
 )
 
 func TestWebFetchResult(t *testing.T) {
