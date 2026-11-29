@@ -28,6 +28,7 @@ func TestFileToolsThroughRegistry(t *testing.T) {
 	}{
 		{"write_file", map[string]any{"path": "fixture.txt", "content": "one\ntwo"}, "wrote 7 bytes"},
 		{"edit_file", map[string]any{"path": "fixture.txt", "old_text": "two", "new_text": "three"}, "edited fixture.txt"},
+		{"read_file", map[string]any{"path": "fixture.txt", "limit": 1}, "offset=2"},
 		{"read_file", map[string]any{"path": "fixture.txt", "offset": float64(2), "limit": 1}, "2| three"},
 		{"list_dir", map[string]any{"path": "."}, "fixture.txt"},
 		{"find", map[string]any{"path": ".", "pattern": "*.txt"}, "fixture.txt"},

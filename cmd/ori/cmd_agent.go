@@ -67,7 +67,7 @@ func resolveSessionKey(flagValue string) string {
 func runAgent(cmd *cobra.Command, args []string) error {
 	// Replaying -m after re-exec would submit the same command indefinitely.
 	if name, _, _ := strings.Cut(agentMessageFlag, " "); name == "/restart" {
-		fmt.Fprintln(cmd.OutOrStdout(), "This single-message session exits after the command. Run ori agent to start an interactive session.")
+		fmt.Fprintln(cmd.OutOrStdout(), "This single-message session exits after the command. Run ori to start an interactive session.")
 		return nil
 	}
 	ctx, cancel := context.WithCancel(cmd.Context())

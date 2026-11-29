@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"ori/internal/prompts"
 )
 
 //go:embed builtin/*
@@ -270,7 +272,7 @@ func (l *SkillLoader) BuildSkillsSummary() string {
 	}
 
 	lines = append(lines, "</skills>")
-	return "## Available Skills\n\nThe following Agent Skills are available. Use read_skill with the listed name to read the full instructions before following a skill.\n\n" + joinStrings(lines, "\n")
+	return prompts.Skills().Available.Render(strings.Join(lines, "\n"))
 }
 
 // GetAlwaysSkills returns skills marked as always=true that are available

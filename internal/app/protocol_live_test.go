@@ -12,7 +12,6 @@ import (
 	"ori/internal/bus"
 	"ori/internal/llm"
 	"ori/internal/llm/protocol"
-	"ori/internal/runtime"
 	"ori/internal/session"
 	"ori/internal/tool"
 	"ori/internal/tool/fs"
@@ -65,7 +64,7 @@ func runFileConversation(t *testing.T, client llm.Provider, model llm.Model, fil
 			Settings: app.AgentSettings{
 				Model:            model,
 				StreamFn:         client.Stream,
-				TransformContext: runtime.RuntimeContextTransform(runtime.RuntimeContext{}),
+				TransformContext: app.TurnContext("", ""),
 				SystemPrompt:     "Follow the user's request. Use only the provided read tool for the test fixture.",
 			},
 		})

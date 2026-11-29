@@ -104,3 +104,13 @@ func TestReadSkillFromModelCatalog(t *testing.T) {
 		t.Error("explicit invocation lost the skill body")
 	}
 }
+
+func TestWorkspacePromptTreatsTemplateSyntaxAsContent(t *testing.T) {
+	dir := t.TempDir()
+	content := "User rule: {{.Workspace}}"
+	writeAppSkillFile(t, filepath.Join(dir, "AGENTS.md"), content)
+	prompt := buildSystemPrompt(dir, nil)
+	if !strings.Contains(prompt, dir) || !strings.Contains(prompt, content) {
+		t.Fatalf("workspace context was lost or reinterpreted: %s", prompt)
+	}
+}

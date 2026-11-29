@@ -13,7 +13,8 @@ var rootCmd = &cobra.Command{
 	Use:          "ori",
 	SilenceUsage: true,
 	Short:        "Ori AI Assistant",
-	Long:         fmt.Sprintf("%s ori - Personal AI Assistant", logo),
+	Long:         fmt.Sprintf("%s ori - Personal AI Assistant\n\nRun ori to start an interactive chat.", logo),
+	RunE:         runAgent,
 }
 
 var versionCmd = &cobra.Command{

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"ori/internal/prompts"
 )
 
 const maxSkillListDescriptionRunes = 140
@@ -71,7 +73,7 @@ func ExpandSkillCommand(loader *SkillLoader, text string) (string, bool) {
 	}
 	block := formatSkillBody(skill)
 	if args != "" {
-		return block + "\n\nUser: " + args, true
+		return block + "\n\n" + prompts.Skills().UserArguments.Render(args), true
 	}
 	return block, true
 }
@@ -80,7 +82,7 @@ func formatSkillBody(skill *Skill) string {
 	body := strings.TrimSpace(skill.Content)
 	location := skill.Path
 	baseDir := filepath.Dir(location)
-	return fmt.Sprintf("<skill name=%q location=%q>\nReferences are relative to %s.\n\n%s\n</skill>", skill.Name, location, baseDir, body)
+	return prompts.Skills().Invocation.Render(prompts.Invocation{Name: skill.Name, Location: location, Directory: baseDir, Body: body})
 }
 
 func formatMissingDeps(items []string) string {

@@ -149,11 +149,12 @@ Pi-mono equivalent: `packages/agent/src/agent.ts` (Agent object) + `agent-loop.t
 - `events.go` — `Event` value + typed accessors (`.TurnEnd()`, `.ToolEnd()`, …)
 - `queue.go` — `PendingMessageQueue` with two drain modes (`QueueModeAll` vs `QueueModeOneAtATime`), matching pi-mono's `drainPendingMessages`
 - `hooks/hooks.go` — reusable hook factories: `ChainBefore`, `ChainAfter`, `Logging`, `AllowList`, `DenyList`, `Redact`
-- `context.go` — `SystemPromptBuilder` (workspace + skills + runtime header) and `RuntimeContextTransform` (attaches the recorded turn time and channel metadata to user input, preserving the history prefix on replay)
 
 `runtime` depends on `llm`, `tool`, `errors`, and the standard library.
 
 ### 4. `internal/app` — wiring
+
+Ori 的框架提示词统一在 `internal/prompts/prompts.yaml` 维护，其中 `skills` 段定义技能发现和调用模板。每个内置技能的元数据和正文都在 `internal/skills/builtin/<name>/SKILL.md` 维护。提示词和内置技能随 Go 二进制嵌入，修改后重新构建并重启生效。工具描述、参数说明、调用示例和结果提示由各工具实现维护。`internal/prompts` 只依赖标准库和 YAML 解码器。app 组装工作区、技能和系统提示，并通过 runtime 的上下文钩子附加每条用户消息原有的时间。外部技能、工作区文件和 MCP 返回的内容都作为数据传入。
 
 - `App` holds shared infra: `bus.MessageBus`, `session.SessionStore`, `tool.Registry`, `llm.Registry`, `channels.Manager`, `cron.CronService`.
 - The stock `read_skill` tool in `internal/skills` implements the `internal/tool` contract and returns `internal/llm` text content. It shares the app's skill loader with the prompt builder and slash commands, including embedded skills and visibility settings.

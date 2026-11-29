@@ -60,7 +60,7 @@ Open the configuration wizard in a terminal:
 Under **LLM Provider**, choose **New custom connection**, select Chat Completions,
 Responses or Anthropic Messages, then enter the versioned API base URL, API key
 (optional for local endpoints) and model ID. Choose **Save and Exit** to use it
-with `ori agent`. OpenAI, OpenRouter and Anthropic are also available as presets.
+with `ori`. OpenAI, OpenRouter and Anthropic are also available as presets.
 
 The wizard can edit JSON or YAML configuration files. Changing a custom endpoint
 clears its saved key, Responses storage and hosted tools. Re-enter the key for the
@@ -270,7 +270,7 @@ After building with `make build`, the `ori` binary will be created in the curren
 ./ori status
 
 # Interactive chat
-./ori agent
+./ori
 
 # Single message
 ./ori agent -m "Hello!"
@@ -288,7 +288,7 @@ After building with `make build`, the `ori` binary will be created in the curren
 |---------|-------------|
 | `ori onboard` | Configure Ori interactively in a terminal, or create defaults in scripts |
 | `ori onboard --wizard` | Interactive configuration wizard |
-| `ori agent` | Run the agent |
+| `ori` or `ori agent` | Start an interactive chat |
 | `ori gateway` | Start gateway server |
 | `ori channels` | Manage channels |
 | `ori status` | Show status |

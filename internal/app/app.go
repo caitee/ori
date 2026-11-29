@@ -19,7 +19,6 @@ import (
 	"ori/internal/cron"
 	"ori/internal/llm"
 	"ori/internal/llm/protocol"
-	"ori/internal/runtime"
 	"ori/internal/session"
 	"ori/internal/skills"
 	"ori/internal/tool"
@@ -271,7 +270,7 @@ func (a *App) agentSettings(s config.AgentDefaults, model llm.Model) AgentSettin
 		Temperature:       s.Temperature,
 		MaxTokens:         s.MaxTokens,
 		MaxToolIterations: s.MaxToolIterations,
-		TransformContext:  runtime.RuntimeContextTransform(runtime.RuntimeContext{}),
+		TransformContext:  TurnContext("", ""),
 	}
 }
 
@@ -303,23 +302,6 @@ func (a *App) configuredModel(settings config.AgentDefaults) (llm.Model, error) 
 		ID: id, Name: id, API: api, Provider: name,
 		Reasoning: settings.EnableReasoning, ContextWindow: settings.ContextWindowTokens, MaxTokens: settings.MaxTokens,
 	}, nil
-}
-
-func buildSystemPrompt(workspace string, loader *skills.SkillLoader) string {
-	builder := runtime.NewSystemPromptBuilder(workspace)
-	if loader != nil {
-		builder.Fragments = append(builder.Fragments,
-			runtime.PromptFragmentFunc(loader.BuildSkillsSummary),
-			runtime.PromptFragmentFunc(func() string {
-				content := strings.TrimSpace(loader.LoadSkillsForContext(loader.GetAlwaysSkills()))
-				if content == "" {
-					return ""
-				}
-				return "## Always-On Skills\n\n" + content
-			}),
-		)
-	}
-	return builder.Build()
 }
 
 // Stop performs graceful shutdown.

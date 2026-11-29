@@ -86,7 +86,7 @@ func TestRecoverInterruptedResponsesSession(t *testing.T) {
 			if err := store.Save(sess); err != nil {
 				t.Fatal(err)
 			}
-			transform := runtime.RuntimeContextTransform(runtime.RuntimeContext{})
+			transform := TurnContext("", "")
 			history, err := transform(t.Context(), messagesFromSession(sess))
 			if err != nil {
 				t.Fatal(err)

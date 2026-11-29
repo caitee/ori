@@ -142,7 +142,7 @@ func TestResponsesMixedItemsAndResume(t *testing.T) {
 						StreamFn:         client.Stream,
 						Model:            llm.Model{ID: "test", Provider: "test", API: protocol.Responses},
 						SystemPrompt:     "test rules",
-						TransformContext: runtime.RuntimeContextTransform(runtime.RuntimeContext{}),
+						TransformContext: app.TurnContext("", ""),
 					},
 				})
 				d.SubscribeRuntimeEvents(func(e runtime.Event) {

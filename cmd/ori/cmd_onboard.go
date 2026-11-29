@@ -98,7 +98,7 @@ func runOnboard(cmd *cobra.Command, args []string) {
 	if len(configuredProviders(cfg.Providers)) == 0 {
 		fmt.Printf("Configure a provider in %s or run ori onboard --wizard.\n", configPath)
 	}
-	fmt.Println("Start a chat with ori agent.")
+	fmt.Println("Start a chat with ori.")
 }
 
 // Wizard state
