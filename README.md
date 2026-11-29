@@ -90,6 +90,39 @@ complete list of allowed roots. Each directory must exist at startup. Relative
 entries are resolved from the workspace. Use `"."` to include the workspace itself.
 File tools follow relative symbolic links that stay within the selected root.
 
+The shell tool is off unless `tools.exec.enabled` is `true`. Ori parses each
+command and checks every program it runs, including commands after `;`, `&&` or
+`|`, inside `$(...)`, behind `sudo`, `env`, `xargs` or `find -exec`, and inside
+`sh -c` scripts.
+
+- Read-only commands such as `ls`, `cat`, `grep` and `git status` run without asking.
+- `tools.exec.allow` lists more commands that run without asking. A rule
+  matches the leading words, so `"go test"` covers `go test ./...` but not `go build`.
+- `tools.exec.deny` lists commands that never run. The second word of a rule
+  is compared with the subcommand, so `"git push"` blocks `git -C repo push`
+  but not `git commit -m push`.
+- Ori asks before running anything else. Answer in the terminal, or reply
+  `/allow`, `/allow session` or `/deny` in a chat channel. `/allow session`
+  allows the same command, such as `make build`, for the rest of the conversation.
+  Unanswered requests are denied after 10 minutes.
+- Ori asks every time before high-risk commands, such as recursive deletes,
+  `sudo`, forced pushes, `git reset --hard` or piping a download into a shell,
+  even when an allow rule covers them. Commands like `rm` or `git push` whose
+  arguments come from variables, `$(...)` or `xargs` count as high-risk too,
+  because their final arguments are unknown until they run.
+
+```json
+{
+  "tools": {
+    "exec": {
+      "enabled": true,
+      "allow": ["go test", "make", "npm run"],
+      "deny": ["git push"]
+    }
+  }
+}
+```
+
 For a built-in provider, set `agents.provider` to `openai`, `openrouter` or
 `anthropic`. Put credentials in
 `providers.<name>.api_key`. OpenAI, OpenRouter and Anthropic also accept

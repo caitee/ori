@@ -85,21 +85,6 @@ func TestShellTool_TruncationWithTempFile(t *testing.T) {
 	}
 }
 
-func TestShellTool_AllowDenyHook(t *testing.T) {
-	hook := AllowDenyHook([]string{"echo"}, []string{"rm"})
-	st := NewShellTool(ShellToolOptions{SpawnHook: hook})
-
-	if _, err := st.Execute(context.Background(), "id1", map[string]any{"command": "echo ok"}, nil); err != nil {
-		t.Fatalf("allowed command should succeed, got %v", err)
-	}
-	if _, err := st.Execute(context.Background(), "id1", map[string]any{"command": "ls"}, nil); err == nil {
-		t.Fatalf("command outside allow list should fail")
-	}
-	if _, err := st.Execute(context.Background(), "id1", map[string]any{"command": "rm /tmp/x"}, nil); err == nil {
-		t.Fatalf("denied command should fail")
-	}
-}
-
 // --- helpers ---
 
 func textOf(r *tool.Result) string {

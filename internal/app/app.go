@@ -38,6 +38,7 @@ type App struct {
 	LLMRegistry  *llm.Registry
 	Management   *ManagementService
 	MCPManager   *mcp.MCPManager
+	Approvals    *CommandApprovals
 
 	ChannelManager *channels.Manager
 	CronService    *cron.CronService
@@ -95,6 +96,7 @@ func New(cfg *config.Config) (*App, error) {
 		cancel:         cancel,
 	}
 	a.SkillLoader.SetDisabled(cfg.Skills.Disabled)
+	a.Approvals = NewCommandApprovals(a.deliverReply, DefaultApprovalTimeout)
 
 	if err := a.configureDefaults(); err != nil {
 		a.closeTools()
@@ -143,6 +145,7 @@ func (a *App) Start(ctx context.Context) (err error) {
 		SkillLoader:  a.SkillLoader,
 		Management:   a.Management,
 		MCPManager:   a.MCPManager,
+		Approvals:    a.Approvals,
 	})
 	a.Subagents = NewSubagentManager(runCtx, &a.Dispatcher.settings, a.ToolRegistry, workspace, a.Bus)
 	a.Dispatcher.subagents = a.Subagents

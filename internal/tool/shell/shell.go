@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"strings"
 	"sync"
 	"time"
 
@@ -41,13 +40,15 @@ type ShellSpawnContext struct {
 }
 
 // ShellSpawnHook intercepts a command before execution. It can inspect,
-// modify, or reject (by returning an error) the spawn context.
-type ShellSpawnHook func(ctx ShellSpawnContext) (ShellSpawnContext, error)
+// modify, or reject (by returning an error) the spawn context. ctx is the tool
+// call context and may wait for user approval.
+type ShellSpawnHook func(ctx context.Context, spawn ShellSpawnContext) (ShellSpawnContext, error)
 
 // ShellToolOptions configures the shell tool at construction time.
 type ShellToolOptions struct {
-	Operations    ShellOperations
-	SpawnHook     ShellSpawnHook
+	Operations ShellOperations
+	SpawnHook  ShellSpawnHook
+	// CommandPrefix is trusted setup code prepended after hooks inspect the command.
 	CommandPrefix string
 	Cwd           string
 }
@@ -133,60 +134,22 @@ func LocalShellOperations() ShellOperations {
 
 // --- Hook constructors ---
 
-// AllowDenyHook builds a SpawnHook from allow/deny lists. If allow is
-// non-empty, only listed programs may run. Deny always takes precedence.
-func AllowDenyHook(allow, deny []string) ShellSpawnHook {
-	return func(ctx ShellSpawnContext) (ShellSpawnContext, error) {
-		program := extractProgram(ctx.Command)
-
-		for _, d := range deny {
-			if program == d {
-				return ctx, fmt.Errorf("command %q is denied", program)
-			}
-		}
-
-		if len(allow) > 0 {
-			allowed := false
-			for _, a := range allow {
-				if program == a {
-					allowed = true
-					break
-				}
-			}
-			if !allowed {
-				return ctx, fmt.Errorf("command %q is not in allow list", program)
-			}
-		}
-
-		return ctx, nil
-	}
-}
-
 // ChainHooks composes multiple hooks into one. They run in order; the first
 // error short-circuits.
 func ChainHooks(hooks ...ShellSpawnHook) ShellSpawnHook {
-	return func(ctx ShellSpawnContext) (ShellSpawnContext, error) {
+	return func(ctx context.Context, spawn ShellSpawnContext) (ShellSpawnContext, error) {
 		var err error
 		for _, h := range hooks {
 			if h == nil {
 				continue
 			}
-			ctx, err = h(ctx)
+			spawn, err = h(ctx, spawn)
 			if err != nil {
-				return ctx, err
+				return spawn, err
 			}
 		}
-		return ctx, nil
+		return spawn, nil
 	}
-}
-
-// extractProgram parses the first token from a shell command string.
-func extractProgram(command string) string {
-	fields := strings.Fields(command)
-	if len(fields) == 0 {
-		return ""
-	}
-	return fields[0]
 }
 
 // --- Shell AgentTool ---
@@ -252,17 +215,16 @@ func (t *shellTool) Execute(
 		return nil, fmt.Errorf("command must be a non-empty string")
 	}
 
-	if t.commandPrefix != "" {
-		cmd = t.commandPrefix + "\n" + cmd
-	}
-
 	spawnCtx := ShellSpawnContext{Command: cmd, Cwd: t.cwd}
 	if t.hook != nil {
 		var err error
-		spawnCtx, err = t.hook(spawnCtx)
+		spawnCtx, err = t.hook(ctx, spawnCtx)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if t.commandPrefix != "" {
+		spawnCtx.Command = t.commandPrefix + "\n" + spawnCtx.Command
 	}
 
 	var timeout time.Duration

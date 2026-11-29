@@ -1044,8 +1044,9 @@ func TestTranscriptFromSessionMessagesPreservesToolResultBeforeFinalText(t *test
 
 	tr := transcriptFromSessionMessages(messages, time.Unix(1, 0))
 	out := plainView(transcriptRenderer{}.renderTranscript(tr, renderContext{
-		width:    100,
-		viewMode: transcriptViewNormal,
+		width:         100,
+		viewMode:      transcriptViewNormal,
+		toolsExpanded: true,
 	}))
 
 	assertInOrder(t, out,
@@ -1081,8 +1082,9 @@ func TestTranscriptFromSessionMessagesDoesNotMoveFinalTextBeforePriorTools(t *te
 
 	tr := transcriptFromSessionMessages(messages, time.Unix(1, 0))
 	out := plainView(transcriptRenderer{}.renderTranscript(tr, renderContext{
-		width:    100,
-		viewMode: transcriptViewNormal,
+		width:         100,
+		viewMode:      transcriptViewNormal,
+		toolsExpanded: true,
 	}))
 
 	assertInOrder(t, out,
@@ -1813,9 +1815,9 @@ func TestViewUsesAltScreenWithBottomMargin(t *testing.T) {
 
 func TestTranscriptViewportStartsWithBanner(t *testing.T) {
 	m := newTestModel()
-	m.banner = "BANNER\n\n Interactive mode\n\n"
+	m.banner = "BANNER\n\n  Interactive mode\n\n"
 	m.Update(tea.WindowSizeMsg{Width: 40, Height: 20})
-	if got := m.renderTranscriptViewportContentForWidth(40); got != "BANNER\n\n Interactive mode" {
+	if got := m.renderTranscriptViewportContentForWidth(40); got != "BANNER\n\n  Interactive mode" {
 		t.Fatalf("empty transcript content = %q", got)
 	}
 	m.transcript.appendUserBlock("u1", "hi", time.Now())

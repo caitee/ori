@@ -49,6 +49,7 @@ type Dispatcher struct {
 	skillLoader      *skills.SkillLoader
 	management       *ManagementService
 	mcpManager       *mcp.MCPManager
+	approvals        *CommandApprovals
 
 	reasoningStates sync.Map // sessionKey -> bool
 
@@ -95,6 +96,7 @@ type DispatcherOptions struct {
 	Management   *ManagementService
 	MCPManager   *mcp.MCPManager
 	Subagents    SubagentSpawner
+	Approvals    *CommandApprovals
 	Settings     AgentSettings
 }
 
@@ -117,6 +119,7 @@ func NewDispatcher(opts DispatcherOptions) *Dispatcher {
 		management:       opts.Management,
 		subagents:        opts.Subagents,
 		mcpManager:       opts.MCPManager,
+		approvals:        opts.Approvals,
 		commands:         map[string]Command{},
 		running:          map[string]*activeRun{},
 		runtimeListeners: map[int]func(runtime.Event){},
@@ -178,6 +181,9 @@ func (d *Dispatcher) Model() llm.Model {
 	return d.settings.Load().Model
 }
 
+// Approvals returns the command approval broker, when configured.
+func (d *Dispatcher) Approvals() *CommandApprovals { return d.approvals }
+
 // Management returns the app management service, when configured.
 func (d *Dispatcher) Management() *ManagementService { return d.management }
 
@@ -217,6 +223,9 @@ func (d *Dispatcher) resetReservedSession(key string, run *activeRun) error {
 	}
 	if err := d.sessionStore.Reset(key); err != nil {
 		return err
+	}
+	if d.approvals != nil {
+		d.approvals.ForgetSession(key)
 	}
 	d.takeIdleAgent(key)
 	return nil

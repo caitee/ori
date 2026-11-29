@@ -77,11 +77,23 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.mu.Unlock()
 		return m, nil
 
+	case approvalRequestMsg:
+		if msg.sessionKey != m.sessionKey {
+			return m, nil
+		}
+		m.mu.Lock()
+		m.addApproval(msg.prompt)
+		m.mu.Unlock()
+		return m, nil
+
 	case runtimeEventMsg:
 		if (msg.ev.SessionID != "" && msg.ev.SessionID != m.sessionKey) || (!msg.ev.Timestamp.IsZero() && msg.ev.Timestamp.Before(m.runSubmittedAt)) {
 			return m, nil
 		}
 		m.mu.Lock()
+		if msg.ev.Kind == runtime.EventAgentEnd && len(m.approvals) > 0 {
+			m.dropFinishedApprovals()
+		}
 		if m.active && !m.runtimeStarted {
 			m.runtimeStarted = true
 			if m.stopRequested {
@@ -129,6 +141,15 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.shutdown()
 			m.viewVersion++
 			return m, tea.Quit
+		}
+		if len(m.approvals) > 0 {
+			return m, m.handleApprovalKey(msg)
+		}
+		if msg.Keystroke() == "ctrl+o" {
+			m.toolsExpanded = !m.toolsExpanded
+			m.refreshTranscriptViewport()
+			m.viewVersion++
+			return m, nil
 		}
 		if m.panel != nil {
 			if handled, cmd := m.handleManagementPanelKey(msg); handled {

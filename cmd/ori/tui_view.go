@@ -80,18 +80,29 @@ func (m *interactiveModel) View() tea.View {
 		footer.WriteString(paddedViewLine(waitingStyle.Render("new transcript output below"), padding, width))
 		footer.WriteString("\n")
 	}
-	if status := m.statusLine(asst, elapsed, width-padding*2); status != "" {
-		footer.WriteString(paddedViewLine(status, padding, width))
+	approving := len(m.approvals) > 0
+	// The live status line starts at the edge like ✦ and >; the finished
+	// summary lines up with the indented transcript content.
+	indent := 0
+	if !m.active && !m.waiting {
+		indent = contentIndent
+	}
+	if status := m.statusLine(asst, elapsed, width-padding*2-indent); status != "" && !approving {
+		footer.WriteString(paddedViewLine(status, padding+indent, width))
 		footer.WriteByte('\n')
 	}
 	footer.WriteString(sep)
 	footer.WriteString("\n")
-	if suggestions := m.renderSlashCommandSuggestions(); suggestions != "" {
-		footer.WriteString(padRenderedLines(strings.TrimRight(suggestions, "\n"), padding, width))
-		footer.WriteString("\n")
+	if approving {
+		footer.WriteString(padRenderedLines(m.renderApprovalPrompt(max(1, width-padding*2)), padding, width))
+	} else {
+		if suggestions := m.renderSlashCommandSuggestions(); suggestions != "" {
+			footer.WriteString(padRenderedLines(strings.TrimRight(suggestions, "\n"), padding, width))
+			footer.WriteString("\n")
+		}
+		footer.WriteString(strings.Repeat(" ", padding))
+		footer.WriteString(textInputOut)
 	}
-	footer.WriteString(strings.Repeat(" ", padding))
-	footer.WriteString(textInputOut)
 	footerText := footer.String()
 
 	if view := strings.TrimRight(viewportOut, "\n"); strings.TrimSpace(view) != "" {
@@ -110,7 +121,7 @@ func (m *interactiveModel) View() tea.View {
 
 	out := tea.NewView(s.String())
 	out.AltScreen = true
-	if m.focus == focusInput && m.panel == nil {
+	if m.focus == focusInput && m.panel == nil && !approving {
 		row := strings.Count(out.Content, "\n")
 		if m.terminalHeight > 0 {
 			row = min(row, m.terminalHeight-1)
@@ -337,6 +348,8 @@ func (m *interactiveModel) renderTranscriptViewportContentForWidth(width int) st
 		active:   m.active,
 		now:      time.Now(),
 		viewMode: normalizeTranscriptViewMode(m.viewMode),
+
+		toolsExpanded: m.toolsExpanded,
 	})
 	if body == "" {
 		return strings.TrimRight(m.banner, "\n")

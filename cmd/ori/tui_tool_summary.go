@@ -55,6 +55,9 @@ func toolAction(tool *toolCallSegment) string {
 		}
 	case "shell":
 		action, target = verb("Running", "Ran", "Run"), firstNonEmpty(arg("command"), arg("cmd"))
+		if running && tool.awaitingApproval {
+			action = "Waiting for approval to run"
+		}
 	default:
 		action, target = firstNonEmpty(tool.name, "tool"), firstNonEmpty(path, arg("query"))
 	}
@@ -62,6 +65,37 @@ func toolAction(tool *toolCallSegment) string {
 		action += " (orphan)"
 	}
 	return strings.TrimSpace(action + " " + target)
+}
+
+// renderCollapsedTools summarizes the tool calls of a finished turn as one line.
+func renderCollapsedTools(segments []assistantSegment, ctx renderContext) string {
+	var calls, failed, stopped int
+	for _, seg := range segments {
+		if seg.kind != segmentKindTool || seg.tool == nil {
+			continue
+		}
+		calls++
+		switch seg.tool.status {
+		case toolStatusError:
+			failed++
+		case toolStatusStopped:
+			stopped++
+		}
+	}
+	line := fmt.Sprintf("✓ Used %d tool", calls)
+	if calls != 1 {
+		line += "s"
+	}
+	if failed > 0 {
+		line += fmt.Sprintf(" · %d failed", failed)
+	}
+	if stopped > 0 {
+		line += fmt.Sprintf(" · %d stopped", stopped)
+	}
+	if ctx.latestTurn {
+		line += " · ctrl+o to expand"
+	}
+	return toolDoneStyle.Render(fitLine(line, ctx.width))
 }
 
 func renderToolGroup(group []assistantSegment, width int) string {
@@ -77,7 +111,7 @@ func renderToolGroup(group []assistantSegment, width int) string {
 		summary += ", " + strings.TrimPrefix(toolAction(second), "Searched for ")
 		summary += fmt.Sprintf(" · %d searches", len(group))
 	}
-	return toolDoneStyle.Render(fitLine("  ✓ "+strings.Join(strings.Fields(summary), " "), width))
+	return toolDoneStyle.Render(fitLine("✓ "+strings.Join(strings.Fields(summary), " "), width))
 }
 
 func (r transcriptRenderer) renderToolSummarySegment(tool *toolCallSegment, ctx renderContext) string {
@@ -92,7 +126,10 @@ func (r transcriptRenderer) renderToolSummarySegment(tool *toolCallSegment, ctx 
 	case toolStatusPending:
 		icon, style = "○", toolEntryStyle
 	}
-	line := "  " + icon + " " + toolAction(tool)
+	if tool.awaitingApproval && tool.status == toolStatusRunning {
+		icon, style = "◇", approvalToolStyle
+	}
+	line := icon + " " + toolAction(tool)
 	if tool.status == toolStatusStopped {
 		line += " · stopped"
 	}
@@ -110,7 +147,7 @@ func (r transcriptRenderer) renderToolSummarySegment(tool *toolCallSegment, ctx 
 		}
 		if reason != "" {
 			line, _, _ := strings.Cut(reason, "\n")
-			out += "\n" + toolErrorStyle.Render(fitPrefixedLine("    │ Error: ", line, ctx.width))
+			out += "\n" + toolErrorStyle.Render(fitPrefixedLine("  │ Error: ", line, ctx.width))
 		}
 	}
 	return out

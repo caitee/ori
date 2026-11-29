@@ -19,6 +19,7 @@ require (
 	github.com/spf13/viper v1.18.2
 	golang.org/x/term v0.36.0
 	gopkg.in/yaml.v3 v3.0.1
+	mvdan.cc/sh/v3 v3.12.0
 )
 
 require (

@@ -32,11 +32,11 @@ func (a *App) configureDefaults() error {
 	reg.Register(crontool.NewCronTool(a.CronService))
 	exec := a.Config.Tools.Exec
 	if exec.Enabled {
-		var hook shell.ShellSpawnHook
-		if len(exec.Allow) > 0 || len(exec.Deny) > 0 {
-			hook = shell.AllowDenyHook(exec.Allow, exec.Deny)
+		policy, err := shell.NewPolicy(exec.Allow, exec.Deny)
+		if err != nil {
+			return err
 		}
-		reg.Register(shell.NewShellTool(shell.ShellToolOptions{SpawnHook: hook}))
+		reg.Register(shell.NewShellTool(shell.ShellToolOptions{SpawnHook: shell.PolicyHook(policy, a.Approvals)}))
 	}
 	webCfg := a.Config.Tools.Web
 	reg.Register(web.NewWebToolWithConfig(&web.WebSearchConfig{Provider: webCfg.SearchProvider, APIKey: webCfg.SearchAPIKey, BaseURL: webCfg.SearchBaseURL, MaxResults: webCfg.SearchMaxResults}))

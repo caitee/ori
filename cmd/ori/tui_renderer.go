@@ -30,9 +30,27 @@ type renderContext struct {
 	active   bool
 	now      time.Time
 	viewMode transcriptViewMode
+	// toolsExpanded shows each tool call of finished turns in normal view.
+	toolsExpanded bool
+	// latestTurn marks the last assistant block, which carries the expand hint.
+	latestTurn bool
 }
 
 type transcriptRenderer struct{}
+
+// contentIndent is the indent of everything under a block header (✦ ori,
+// a slash command) and of header-less blocks such as system notices. Block
+// renderers lay out their body at contentWidth and indentContent shifts it
+// once, so no body line carries its own leading spaces.
+const contentIndent = 2
+
+func contentWidth(width int) int {
+	return max(1, width-contentIndent)
+}
+
+func indentContent(rendered string, width int) string {
+	return padRenderedLines(rendered, contentIndent, width)
+}
 
 func (r transcriptRenderer) renderTranscript(tr transcript, ctx renderContext) string {
 	ctx = normalizeRenderContext(ctx)
@@ -41,11 +59,19 @@ func (r transcriptRenderer) renderTranscript(tr transcript, ctx renderContext) s
 	if blockWidth < 1 {
 		blockWidth = 1
 	}
+	latest := -1
+	for i := len(tr.blocks) - 1; i >= 0; i-- {
+		if tr.blocks[i].kind == blockKindAssistant {
+			latest = i
+			break
+		}
+	}
 	parts := make([]string, 0, len(tr.blocks))
 	for i := range tr.blocks {
 		blockCtx := ctx
 		blockCtx.width = blockWidth
 		blockCtx.active = isLiveAssistantBlock(tr.blocks[i], tr.activeAssistantID)
+		blockCtx.latestTurn = i == latest
 		rendered := strings.TrimRight(r.renderBlock(tr.blocks[i], blockCtx), "\n")
 		if strings.TrimSpace(rendered) == "" {
 			continue
@@ -93,16 +119,49 @@ func (r transcriptRenderer) renderAssistantBlock(asst *assistantBlock, ctx rende
 	}
 	var b strings.Builder
 	header := "✦ ori"
-	if status := transcriptStatusString(asst.status); status != "" && asst.status != assistantStatusDone {
+	if asst.awaitingApproval() {
+		header += " · waiting for approval"
+	} else if status := transcriptStatusString(asst.status); status != "" && asst.status != assistantStatusDone {
 		header += " · " + status
 	}
 	b.WriteString(spinnerStyle.Render(fitLine(header, ctx.width)))
 
-	renderedText := false
+	width := ctx.width
+	ctx.width = contentWidth(width)
+	// A blank line separates the header from the first piece of content.
+	firstPiece := true
+	writePiece := func(rendered string) {
+		if firstPiece {
+			firstPiece = false
+			b.WriteString("\n\n")
+			rendered = trimLeadingBlankLines(rendered)
+		} else {
+			b.WriteString("\n")
+		}
+		b.WriteString(indentContent(rendered, width))
+	}
+
+	collapseTools := ctx.viewMode == transcriptViewNormal && !ctx.toolsExpanded && !ctx.active && isTerminalAssistantStatus(asst.status)
+	renderedText, summarizedTools := false, false
 	for i := 0; i < len(asst.segments); i++ {
 		seg := asst.segments[i]
 		var rendered string
-		if ctx.viewMode == transcriptViewNormal && groupableTool(seg.tool) {
+		if collapseTools && seg.kind == segmentKindTool {
+			// One line for every call in the turn, where the first call was.
+			// Reasoning between calls is hidden with them.
+			end := i + 1
+			for end < len(asst.segments) && (asst.segments[end].kind == segmentKindTool || asst.segments[end].kind == segmentKindReasoning) {
+				end++
+			}
+			if !summarizedTools {
+				rendered = renderCollapsedTools(asst.segments, ctx)
+				summarizedTools = true
+			}
+			i = end - 1
+			if rendered == "" {
+				continue
+			}
+		} else if ctx.viewMode == transcriptViewNormal && groupableTool(seg.tool) {
 			end := i + 1
 			for end < len(asst.segments) && groupableTool(asst.segments[end].tool) && asst.segments[end].tool.name == seg.tool.name {
 				end++
@@ -121,18 +180,26 @@ func (r transcriptRenderer) renderAssistantBlock(asst *assistantBlock, ctx rende
 		if seg.kind == segmentKindText {
 			renderedText = true
 		}
-		b.WriteString("\n")
-		b.WriteString(rendered)
+		writePiece(rendered)
 	}
 	if !renderedText && asst.finalText != "" {
-		b.WriteString("\n")
-		b.WriteString(renderMarkdownForWidth(asst.finalText, ctx.width))
+		writePiece(renderMarkdownForWidth(asst.finalText, ctx.width))
 	}
 	if asst.keepTiming() {
 		b.WriteString("\n")
-		b.WriteString(waitingStyle.Render(fitLine(asst.timingSummary(), ctx.width)))
+		b.WriteString(indentContent(waitingStyle.Render(fitLine(asst.timingSummary(), ctx.width)), width))
 	}
 	return b.String()
+}
+
+func trimLeadingBlankLines(s string) string {
+	for {
+		line, rest, ok := strings.Cut(s, "\n")
+		if !ok || strings.TrimSpace(ansi.Strip(line)) != "" {
+			return s
+		}
+		s = rest
+	}
 }
 
 func (r transcriptRenderer) renderSegment(seg assistantSegment, ctx renderContext) string {
@@ -172,12 +239,12 @@ func (r transcriptRenderer) renderToolSegment(tool *toolCallSegment, ctx renderC
 	if tool.orphan {
 		name += " (orphan)"
 	}
-	header := fmt.Sprintf("  %s %s%s", icon, name, status)
+	header := fmt.Sprintf("%s %s%s", icon, name, status)
 	b.WriteString(iconStyle.Render(fitLine(header, ctx.width)))
 	b.WriteString("\n")
 
 	for _, key := range sortedArgKeys(tool.args) {
-		prefix := fmt.Sprintf("    │ %-10s ", truncateStr(key, 10))
+		prefix := fmt.Sprintf("  │ %-10s ", truncateStr(key, 10))
 		b.WriteString(toolArgsStyle.Render(fitPrefixedLine(prefix, formatArgValue(tool.args[key]), ctx.width)))
 		b.WriteString("\n")
 	}
@@ -209,11 +276,11 @@ func (r transcriptRenderer) renderCommandBlock(cmd *commandBlock, ctx renderCont
 	b.WriteString(slashCommandSelectedStyle.Render(fitLine(header, ctx.width)))
 	if cmd.text != "" {
 		b.WriteString("\n")
-		b.WriteString(wrapPlainText(cmd.text, ctx.width))
+		b.WriteString(indentContent(wrapPlainText(cmd.text, contentWidth(ctx.width)), ctx.width))
 	}
 	if cmd.markdown != "" {
 		b.WriteString("\n")
-		b.WriteString(renderMarkdownForWidth(cmd.markdown, ctx.width))
+		b.WriteString(indentContent(renderMarkdownForWidth(cmd.markdown, contentWidth(ctx.width)), ctx.width))
 	}
 	return b.String()
 }
@@ -224,7 +291,8 @@ func (r transcriptRenderer) renderSystemBlock(system *systemBlock, ctx renderCon
 	}
 	ctx = normalizeRenderContext(ctx)
 	label := systemLevelLabel(system.level)
-	return waitingStyle.Render(fitLine(label+" · "+system.message, ctx.width))
+	line := waitingStyle.Render(fitLine(label+" · "+system.message, contentWidth(ctx.width)))
+	return indentContent(line, ctx.width)
 }
 
 func normalizeRenderContext(ctx renderContext) renderContext {
@@ -247,6 +315,9 @@ func toolSegmentStatusParts(tool *toolCallSegment, ctx renderContext) (string, s
 	case toolStatusError:
 		return "✗", toolSegmentMetaText(tool), toolErrorStyle
 	case toolStatusRunning:
+		if tool.awaitingApproval {
+			return "◇", " waiting for approval", approvalToolStyle
+		}
 		if !tool.startedAt.IsZero() {
 			elapsed := ctx.now.Sub(tool.startedAt).Milliseconds()
 			if elapsed < 0 {
@@ -293,14 +364,14 @@ func renderToolPreviewForWidth(label, content string, style lipgloss.Style, widt
 	}
 	visible := min(len(lines), maxLines)
 	var b strings.Builder
-	b.WriteString(style.Render(fitLine("    │ "+label, width)))
+	b.WriteString(style.Render(fitLine("  │ "+label, width)))
 	b.WriteString("\n")
 	for _, line := range lines[:visible] {
-		b.WriteString(style.Render(fitPrefixedLine("    │ ", line, width)))
+		b.WriteString(style.Render(fitPrefixedLine("  │ ", line, width)))
 		b.WriteString("\n")
 	}
 	if hidden := len(lines) - visible; hidden > 0 {
-		b.WriteString(style.Render(fitLine(fmt.Sprintf("    │ ... %d more lines", hidden), width)))
+		b.WriteString(style.Render(fitLine(fmt.Sprintf("  │ ... %d more lines", hidden), width)))
 		b.WriteString("\n")
 	}
 	return b.String()
@@ -335,7 +406,7 @@ func renderReasoningSummaryHeaderForWidth(lineCount, width int) string {
 	if lineCount <= 0 {
 		return ""
 	}
-	return reasoningHeaderStyle.Render(fitLine(fmt.Sprintf("  thinking · %d lines summarized", lineCount), width))
+	return reasoningHeaderStyle.Render(fitLine(fmt.Sprintf("thinking · %d lines summarized", lineCount), width))
 }
 
 func renderMarkdownForWidth(content string, width int) string {
@@ -344,7 +415,7 @@ func renderMarkdownForWidth(content string, width int) string {
 	}
 	content = preprocessMath(content)
 	renderer, _ := glamour.NewTermRenderer(
-		glamour.WithStandardStyle("dark"),
+		glamour.WithStyles(transcriptMarkdownStyle),
 		glamour.WithWordWrap(markdownWrapWidth(width)),
 	)
 	if renderer == nil {
@@ -363,7 +434,7 @@ func renderReasoningMarkdownForWidth(content string, width int) string {
 	}
 	content = preprocessMath(content)
 	renderer, _ := glamour.NewTermRenderer(
-		glamour.WithStylesFromJSONBytes(reasoningStyleJSON),
+		glamour.WithStyles(transcriptReasoningStyle),
 		glamour.WithWordWrap(markdownWrapWidth(width)),
 	)
 	if renderer == nil {

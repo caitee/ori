@@ -132,6 +132,8 @@ type toolCallSegment struct {
 	lastUpdate time.Time
 	expanded   bool
 	orphan     bool
+	// awaitingApproval is set while the user decides whether the call may run.
+	awaitingApproval bool
 }
 
 type commandBlock struct {
@@ -498,6 +500,15 @@ func (a *assistantBlock) findToolSegment(id, name string) (*toolCallSegment, int
 		}
 	}
 	return nil, -1
+}
+
+func (a *assistantBlock) awaitingApproval() bool {
+	for _, seg := range a.segments {
+		if seg.tool != nil && seg.tool.status == toolStatusRunning && seg.tool.awaitingApproval {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *assistantBlock) hasRunningTool() bool {

@@ -13,6 +13,7 @@ const (
 	CodeToolExecutionTimeout Code = "tool.execution_timeout"
 	CodeToolNotFound         Code = "tool.not_found"
 	CodeToolNotAllowed       Code = "tool.not_allowed"
+	CodeToolApprovalDenied   Code = "tool.approval_denied"
 
 	CodeRuntimeContextOverflow    Code = "runtime.context_overflow"
 	CodeRuntimeToolIterationLimit Code = "runtime.tool_iteration_limit"

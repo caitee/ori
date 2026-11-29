@@ -12,6 +12,7 @@ import (
 
 	"ori/internal/bus"
 	"ori/internal/skills"
+	"ori/internal/tool/shell"
 )
 
 // version is the legacy ori version string surfaced by /status.
@@ -54,6 +55,8 @@ type SlashCommandHandler func(ctx context.Context, d *Dispatcher, args string, i
 func RegisterDefaultCommands(d *Dispatcher) {
 	d.RegisterSlashCommand(Command{Name: "help", Description: "Show available commands", Scope: CommandScopeApp, Handler: handleHelp})
 	d.RegisterSlashCommand(Command{Name: "stop", Description: "Stop the current task", Scope: CommandScopeApp, Handler: handleStop})
+	d.RegisterSlashCommand(Command{Name: "allow", Description: "Run the command waiting for approval", ArgumentHint: "[session]", Scope: CommandScopeApp, Handler: handleAllow})
+	d.RegisterSlashCommand(Command{Name: "deny", Description: "Block the command waiting for approval", Scope: CommandScopeApp, Handler: handleDeny})
 	d.RegisterSlashCommand(Command{Name: "restart", Description: "Restart the bot", Scope: CommandScopeApp, Handler: handleRestart})
 	d.RegisterSlashCommand(Command{Name: "status", Description: "Show bot status", Scope: CommandScopeApp, Handler: handleStatus})
 	d.RegisterSlashCommand(Command{Name: "clear", Description: "Clear the current conversation", Scope: CommandScopeApp, Handler: handleNew})
@@ -92,6 +95,44 @@ func handleStop(ctx context.Context, d *Dispatcher, args string, inbound bus.Inb
 		return &CommandResult{Text: "Stopped active task.", Status: "stopped"}, nil
 	}
 	return &CommandResult{Text: "No active task to stop.", Status: "idle"}, nil
+}
+
+func handleAllow(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
+	decision := shell.ApprovalOnce
+	switch strings.TrimSpace(args) {
+	case "":
+	case "session":
+		decision = shell.ApprovalForSession
+	default:
+		return &CommandResult{Text: "Usage: /allow or /allow session"}, nil
+	}
+	prompt, ok := resolveApproval(d, inbound, decision)
+	if !ok {
+		return &CommandResult{Text: "No command is waiting for approval."}, nil
+	}
+	if decision == shell.ApprovalForSession && len(prompt.Rules) > 0 {
+		return &CommandResult{Text: fmt.Sprintf("Allowed %s for this conversation.", quoteRules(prompt.Rules))}, nil
+	}
+	if decision == shell.ApprovalForSession {
+		return &CommandResult{Text: "This command can only be allowed once. Allowed it this time: " + prompt.Command}, nil
+	}
+	return &CommandResult{Text: "Allowed once: " + prompt.Command}, nil
+}
+
+func handleDeny(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {
+	prompt, ok := resolveApproval(d, inbound, shell.ApprovalDenied)
+	if !ok {
+		return &CommandResult{Text: "No command is waiting for approval."}, nil
+	}
+	return &CommandResult{Text: "Blocked: " + prompt.Command}, nil
+}
+
+func resolveApproval(d *Dispatcher, inbound bus.InboundMessage, decision shell.ApprovalDecision) (ApprovalPrompt, bool) {
+	if d.approvals == nil {
+		return ApprovalPrompt{}, false
+	}
+	from := bus.Origin{Channel: inbound.Channel, ChatID: inbound.ChatID, SessionKey: inbound.SessionKey, SenderID: inbound.SenderID}
+	return d.approvals.ResolveOldest(from, decision)
 }
 
 func handleRestart(ctx context.Context, d *Dispatcher, args string, inbound bus.InboundMessage) (*CommandResult, error) {

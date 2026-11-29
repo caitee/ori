@@ -83,11 +83,15 @@ type WebConfig struct {
 	SearchMaxResults int    `mapstructure:"search_max_results" json:"search_max_results,omitzero"`
 }
 
-// ExecConfig defines execution restrictions
+// ExecConfig controls the shell tool. Rules match a program invocation by its
+// leading words, such as "git status". Commands that no rule allows and that are
+// not read-only wait for the user's approval.
 type ExecConfig struct {
-	Enabled bool     `mapstructure:"enabled" json:"enabled,omitzero"`
-	Allow   []string `mapstructure:"allow" json:"allow,omitzero"`
-	Deny    []string `mapstructure:"deny" json:"deny,omitzero"`
+	Enabled bool `mapstructure:"enabled" json:"enabled,omitzero"`
+	// Allow lists rules for commands that run without asking.
+	Allow []string `mapstructure:"allow" json:"allow,omitzero"`
+	// Deny lists rules for commands that never run.
+	Deny []string `mapstructure:"deny" json:"deny,omitzero"`
 }
 
 // WorkspaceConfig defines workspace restrictions

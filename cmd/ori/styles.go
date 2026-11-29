@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 
+	"github.com/charmbracelet/glamour/ansi"
+	"github.com/charmbracelet/glamour/styles"
 	"github.com/charmbracelet/lipgloss"
 	"golang.org/x/term"
 )
@@ -218,6 +221,27 @@ var (
   "html_span": {}
 }`)
 )
+
+// Transcript markdown styles drop glamour's document margin: the transcript
+// indents block content itself (see indentContent).
+var (
+	transcriptMarkdownStyle  = withoutDocumentMargin(styles.DarkStyleConfig)
+	transcriptReasoningStyle = withoutDocumentMargin(mustParseStyle(reasoningStyleJSON))
+)
+
+func mustParseStyle(data []byte) ansi.StyleConfig {
+	var cfg ansi.StyleConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		panic(fmt.Sprintf("parse markdown style: %v", err))
+	}
+	return cfg
+}
+
+func withoutDocumentMargin(cfg ansi.StyleConfig) ansi.StyleConfig {
+	var zero uint
+	cfg.Document.Margin = &zero
+	return cfg
+}
 
 var (
 	spinnerStyle = lipgloss.NewStyle().

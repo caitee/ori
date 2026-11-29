@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -13,10 +14,12 @@ import (
 	appcore "ori/internal/app"
 	"ori/internal/bus"
 	"ori/internal/config"
+	"ori/internal/tool/shell"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 var agentCmd = &cobra.Command{
@@ -99,6 +102,10 @@ func runAgent(cmd *cobra.Command, args []string) {
 // outbound response, and prints it to stdout.
 func runAgentSingle(ctx context.Context, app *appcore.App, sessionKey, chatID string) {
 	outbound := app.Bus.ConsumeOutbound()
+	// One reader for every prompt, so input typed ahead of a later prompt
+	// stays buffered instead of being lost with a discarded reader.
+	stdin := bufio.NewReader(os.Stdin)
+	interactive := term.IsTerminal(int(os.Stdin.Fd()))
 
 	app.Bus.PublishInbound(bus.InboundMessage{
 		Channel:    "cli",
@@ -117,6 +124,10 @@ func runAgentSingle(ctx context.Context, app *appcore.App, sessionKey, chatID st
 			if msg.SessionKey != "" && msg.SessionKey != sessionKey || msg.ChatID != chatID {
 				continue
 			}
+			if prompt, ok := msg.Metadata[bus.OutboundMetadataApproval].(appcore.ApprovalPrompt); ok {
+				answerApproval(app.Approvals, prompt, stdin, os.Stderr, interactive)
+				continue
+			}
 			fmt.Println()
 			fmt.Println(assistantLabelStyle.Render("ori:"))
 			fmt.Println()
@@ -132,6 +143,40 @@ func runAgentSingle(ctx context.Context, app *appcore.App, sessionKey, chatID st
 		}
 	}
 
+}
+
+// answerApproval asks about prompt and resolves it, telling the user when
+// the request expired before the answer arrived.
+func answerApproval(approvals *appcore.CommandApprovals, prompt appcore.ApprovalPrompt, in *bufio.Reader, out io.Writer, interactive bool) {
+	decision := askApproval(prompt, in, out, interactive)
+	if !approvals.Resolve(prompt.ID, decision) && decision != shell.ApprovalDenied {
+		fmt.Fprintln(out, "The approval request already expired, so the command did not run.")
+	}
+}
+
+// askApproval shows prompt on out and reads the answer from in. It denies
+// when in is not an interactive terminal.
+func askApproval(prompt appcore.ApprovalPrompt, in *bufio.Reader, out io.Writer, interactive bool) shell.ApprovalDecision {
+	fmt.Fprintf(out, "\nAllow this command?\n  %s\n  Why: %s\n", strings.ReplaceAll(prompt.Command, "\n", "\n  "), strings.Join(prompt.Reasons, "; "))
+	if !interactive {
+		fmt.Fprintln(out, "Denied: stdin is not a terminal.")
+		return shell.ApprovalDenied
+	}
+	choices := "[y] allow once"
+	if len(prompt.Rules) > 0 {
+		choices += fmt.Sprintf(", [a] allow %s for this session", strings.Join(prompt.Rules, ", "))
+	}
+	fmt.Fprintf(out, "%s, [n] deny: ", choices)
+	line, _ := in.ReadString('\n')
+	switch strings.TrimSpace(strings.ToLower(line)) {
+	case "y", "yes":
+		return shell.ApprovalOnce
+	case "a":
+		if len(prompt.Rules) > 0 {
+			return shell.ApprovalForSession
+		}
+	}
+	return shell.ApprovalDenied
 }
 
 func runAgentInteractive(ctx context.Context, app *appcore.App, cfg *config.Config, sessionKey, chatID string) {
@@ -298,7 +343,7 @@ func renderBanner(cfg *config.Config, sessionKey string) string {
 
 	lines = append(lines, fg(borderC, "╰"+strings.Repeat("─", panelW-2)+"╯"))
 
-	return strings.Join(lines, "\n") + "\n\n" + fg(modeC, " Interactive mode") + "\n\n"
+	return strings.Join(lines, "\n") + "\n\n" + indentContent(fg(modeC, "Interactive mode"), panelW) + "\n\n"
 }
 
 func firstNonEmpty(vals ...string) string {

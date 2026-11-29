@@ -73,6 +73,12 @@ type interactiveModel struct {
 	slashCompletionWindowStart int
 
 	panel *managementPanel
+
+	// toolsExpanded shows every tool call of finished turns; ctrl+o toggles it.
+	toolsExpanded bool
+
+	// approvals holds command approval requests in arrival order; the first is shown.
+	approvals []pendingApproval
 }
 
 // viewCacheKey is the tuple we key the View cache on. Equality across calls
@@ -201,6 +207,12 @@ func (m *interactiveModel) pump() {
 		case resp, ok := <-m.outboundCh:
 			if !ok {
 				return
+			}
+			if prompt, ok := resp.Metadata[bus.OutboundMetadataApproval].(appcore.ApprovalPrompt); ok {
+				if m.program != nil {
+					m.program.Send(approvalRequestMsg{sessionKey: resp.SessionKey, prompt: prompt})
+				}
+				continue
 			}
 			if m.program != nil {
 				reason, _ := resp.Metadata["stop_reason"].(string)

@@ -219,8 +219,8 @@ func TestTranscriptRendererUserPlainTextWrapPreservesContent(t *testing.T) {
 	var tr transcript
 	tr.appendUserBlock("user-1", "alpha SENTINEL omega", now)
 
-	out := plainView(transcriptRenderer{}.renderTranscript(tr, renderContext{width: 8, now: now}))
-	assertTranscriptRendererLinesFit(t, out, 8)
+	out := plainView(transcriptRenderer{}.renderTranscript(tr, renderContext{width: 10, now: now}))
+	assertTranscriptRendererLinesFit(t, out, 10)
 	for _, want := range []string{"alpha", "SENTINEL", "omega"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected wrapped user output to preserve %q, got:\n%s", want, out)
@@ -252,8 +252,8 @@ func TestTranscriptRendererCommandPlainTextWrapPreservesContent(t *testing.T) {
 	var tr transcript
 	tr.appendCommandBlock("cmd-1", "/wrap", "alpha SENTINEL omega", "", "ready", now)
 
-	out := plainView(transcriptRenderer{}.renderTranscript(tr, renderContext{width: 8, now: now}))
-	assertTranscriptRendererLinesFit(t, out, 8)
+	out := plainView(transcriptRenderer{}.renderTranscript(tr, renderContext{width: 10, now: now}))
+	assertTranscriptRendererLinesFit(t, out, 10)
 	for _, want := range []string{"alpha", "SENTINEL", "omega"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected wrapped command output to preserve %q, got:\n%s", want, out)

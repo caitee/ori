@@ -46,4 +46,7 @@ const (
 	// that subscribe to runtime.Event use this to decide whether they still
 	// need to render the outbound message or have already drawn the answer.
 	OutboundMetadataAgentEventFinal = "agent_event_final"
+	// OutboundMetadataApproval carries a request for the user to approve a tool
+	// action. Interactive clients render it instead of the message text.
+	OutboundMetadataApproval = "approval"
 )
