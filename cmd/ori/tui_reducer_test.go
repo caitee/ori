@@ -9,7 +9,7 @@ import (
 	"ori/internal/llm"
 	"ori/internal/runtime"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestReducerBuildsAssistantSegmentsFromRuntimeEvents(t *testing.T) {
@@ -110,7 +110,7 @@ func TestReducerFinalizesFromAgentEndAndIgnoresLaterFallback(t *testing.T) {
 		}},
 	})
 
-	m.finalizeTranscriptFromOutbound("fallback duplicate", "", true)
+	m.finalizeTranscriptFromOutbound("fallback duplicate", "", llm.StopReasonStop)
 
 	asst := requireActiveReducerAssistant(t, m)
 	if got := asst.status; got != assistantStatusDone {
@@ -138,7 +138,7 @@ func TestReducerUsesOutboundFallbackWhenRuntimeFinalIsMissing(t *testing.T) {
 		},
 	})
 
-	m.finalizeTranscriptFromOutbound("partial final", "because", true)
+	m.finalizeTranscriptFromOutbound("partial final", "because", llm.StopReasonStop)
 
 	asst := requireActiveReducerAssistant(t, m)
 	if got := asst.finalSource; got != finalSourceFallback {
@@ -362,8 +362,8 @@ func TestSteeringStartsTranscriptBlockAtConsumption(t *testing.T) {
 	defer m.shutdown()
 	m.beginTranscriptPrompt("first", time.Now())
 	previous := m.transcript.activeAssistant()
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("second")})
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(tea.PasteMsg{Content: "second"})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	select {
 	case in := <-b.ConsumeInbound():
 		if in.Content != "second" {

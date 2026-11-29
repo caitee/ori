@@ -2,14 +2,16 @@ package main
 
 import (
 	"sync"
+	"time"
 
 	appcore "ori/internal/app"
 	"ori/internal/bus"
+	"ori/internal/llm"
 	"ori/internal/runtime"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/textinput"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
 )
 
 // interactiveModel is the bubbletea model backing `ori agent` interactive
@@ -37,6 +39,10 @@ type interactiveModel struct {
 	unsubRuntime  func()
 
 	pendingPrompts []submittedPrompt
+	runSubmittedAt time.Time
+	runtimeStarted bool
+	stopRequested  bool
+	tickPending    bool
 	active         bool
 	status         string // current agent status
 
@@ -44,6 +50,7 @@ type interactiveModel struct {
 	nextTranscriptID int
 
 	viewport               viewport.Model
+	terminalHeight         int
 	viewportMaxHeight      int
 	renderer               transcriptRenderer
 	focus                  focusArea
@@ -57,7 +64,7 @@ type interactiveModel struct {
 	// Returning the cached string lets bubbletea's own diff detect no-ops.
 	viewVersion      uint64
 	cachedViewKey    viewCacheKey
-	cachedViewOutput string
+	cachedViewOutput tea.View
 
 	// Slash-command completion state. The query is tracked so selection resets
 	// as soon as the input changes.
@@ -71,10 +78,13 @@ type interactiveModel struct {
 // viewCacheKey is the tuple we key the View cache on. Equality across calls
 // means nothing affecting the output has changed.
 type viewCacheKey struct {
+	elapsed         time.Duration
 	version         uint64
 	spinnerIdx      int
 	width           int
 	textInput       string
+	cursorColumn    int
+	terminalHeight  int
 	active          bool
 	waiting         bool
 	quitting        bool
@@ -100,10 +110,13 @@ type runtimeEventMsg struct {
 type submittedPrompt struct {
 	input, display string
 	shown          bool
+	submittedAt    time.Time
 }
 
 type responseMsg struct {
 	chatID, sessionKey string
+	submittedAt        time.Time
+	stopReason         llm.StopReason
 	toolMessage        bool
 	content            string
 	reasoning          string
@@ -116,9 +129,10 @@ type responseMsg struct {
 func newInteractiveModel(dispatcher *appcore.Dispatcher, messageBus bus.MessageBus, sessionKey, chatID, banner string) *interactiveModel {
 	ti := textinput.New()
 	ti.Placeholder = "Type a message..."
+	ti.SetVirtualCursor(false)
 	ti.Focus()
 	ti.Prompt = "> "
-	vp := viewport.New(getTerminalWidth(), transcriptViewportHeight())
+	vp := viewport.New(viewport.WithWidth(getTerminalWidth()), viewport.WithHeight(transcriptViewportHeight()))
 
 	// Buffered so the runtime emission path doesn't stall on our select loop
 	// during bursty streams.
@@ -133,11 +147,12 @@ func newInteractiveModel(dispatcher *appcore.Dispatcher, messageBus bus.MessageB
 		runtimeEvents:     eventCh,
 		outboundCh:        messageBus.ConsumeOutbound(),
 		viewport:          vp,
-		viewportMaxHeight: vp.Height,
+		viewportMaxHeight: vp.Height(),
 		renderer:          transcriptRenderer{},
 		focus:             focusInput,
 		viewMode:          transcriptViewNormal,
 	}
+	m.refreshTranscriptViewport()
 	m.subscribeRuntimeEvents(sessionKey)
 	return m
 }
@@ -188,7 +203,9 @@ func (m *interactiveModel) pump() {
 				return
 			}
 			if m.program != nil {
-				m.program.Send(responseMsg{
+				reason, _ := resp.Metadata["stop_reason"].(string)
+				submitted, _ := resp.Metadata[bus.OutboundMetadataPromptTime].(time.Time)
+				m.program.Send(responseMsg{stopReason: llm.StopReason(reason), submittedAt: submitted,
 					chatID: resp.ChatID, sessionKey: resp.SessionKey, toolMessage: resp.Metadata[bus.OutboundMetadataToolMessage] == true,
 					content:         resp.Content,
 					reasoning:       resp.Reasoning,
@@ -201,9 +218,9 @@ func (m *interactiveModel) pump() {
 	}
 }
 
-// Init starts all background tickers.
+// Init leaves the status timer idle until the first submission.
 func (m *interactiveModel) Init() tea.Cmd {
-	return tea.Batch(textinput.Blink, m.tickSpinner())
+	return nil
 }
 
 // shutdown releases the runtime subscription. Called on quit.

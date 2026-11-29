@@ -5,31 +5,6 @@ import (
 	"time"
 )
 
-func TestMergeFinalText(t *testing.T) {
-	tests := []struct {
-		name         string
-		streamed     string
-		final        string
-		wantText     string
-		wantConflict bool
-	}{
-		{name: "final empty keeps streamed", streamed: "hello", final: "", wantText: "hello"},
-		{name: "streamed empty uses final", streamed: "", final: "hello", wantText: "hello"},
-		{name: "final extends streamed", streamed: "hello", final: "hello world", wantText: "hello world"},
-		{name: "streamed extends final", streamed: "hello world", final: "hello", wantText: "hello world"},
-		{name: "mismatch prefers final", streamed: "draft", final: "final", wantText: "final", wantConflict: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			gotText, gotConflict := mergeFinalText(tt.streamed, tt.final)
-			if gotText != tt.wantText || gotConflict != tt.wantConflict {
-				t.Fatalf("mergeFinalText(%q, %q) = (%q, %v), want (%q, %v)",
-					tt.streamed, tt.final, gotText, gotConflict, tt.wantText, tt.wantConflict)
-			}
-		})
-	}
-}
-
 func TestTranscriptMergesAdjacentTextAndReasoningSegments(t *testing.T) {
 	var tr transcript
 	tr.appendUserBlock("u1", "hello", time.Unix(1, 0))
@@ -293,47 +268,81 @@ func TestAssistantNoIDSameNameToolStartsCreateSeparateSegments(t *testing.T) {
 	}
 }
 
-func TestAssistantFinalTextConflictClearsStaleTextSegments(t *testing.T) {
-	asst := &assistantBlock{status: assistantStatusThinking}
-	t1 := time.Unix(7, 0)
-	t2 := t1.Add(time.Second)
-	t3 := t1.Add(2 * time.Second)
-	t4 := t1.Add(3 * time.Second)
+func TestAssistantSetFinalTextKeepsTextAroundToolCalls(t *testing.T) {
+	tests := []struct {
+		name         string
+		beforeTool   string
+		afterTool    string
+		final        string
+		wantSegments []string
+	}{
+		{
+			name:         "final repeats closing answer",
+			beforeTool:   "I'll check git status. ",
+			afterTool:    "Clean tree.",
+			final:        "Clean tree.",
+			wantSegments: []string{"I'll check git status. ", "", "Clean tree."},
+		},
+		{
+			name:         "final extends closing answer",
+			beforeTool:   "intent ",
+			afterTool:    "partial",
+			final:        "partial answer",
+			wantSegments: []string{"intent ", "", "partial answer"},
+		},
+		{
+			name:         "final extends whole turn",
+			beforeTool:   "intent ",
+			afterTool:    "partial",
+			final:        "intent partial answer",
+			wantSegments: []string{"intent ", "", "partial answer"},
+		},
+		{
+			name:         "final replaces mismatched closing answer",
+			beforeTool:   "intent ",
+			afterTool:    "draft",
+			final:        "answer",
+			wantSegments: []string{"intent ", "", "answer"},
+		},
+		{
+			name:         "final arrives without streamed answer",
+			beforeTool:   "intent ",
+			final:        "answer",
+			wantSegments: []string{"intent ", "", "answer"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			asst := &assistantBlock{status: assistantStatusThinking}
+			start := time.Unix(7, 0)
+			finalAt := start.Add(3 * time.Second)
+			asst.appendTextDelta(tt.beforeTool, start)
+			asst.upsertToolStart("call-1", "shell", map[string]any{"cmd": "git status"}, start.Add(time.Second))
+			asst.appendTextDelta(tt.afterTool, start.Add(2*time.Second))
 
-	asst.appendTextDelta("draft ", t1)
-	asst.upsertToolStart("call-1", "shell", map[string]any{"cmd": "date"}, t2)
-	asst.appendTextDelta("old", t3)
-	conflict := asst.setFinalText(finalSourceRuntime, "final", t4)
+			asst.setFinalText(finalSourceRuntime, tt.final, finalAt)
 
-	if !conflict || !asst.finalConflict {
-		t.Fatalf("conflict = %v, finalConflict = %v, want both true", conflict, asst.finalConflict)
-	}
-	if len(asst.segments) != 3 {
-		t.Fatalf("segments = %d, want 3", len(asst.segments))
-	}
-	if asst.segments[0].kind != segmentKindText {
-		t.Fatalf("segments[0].kind = %v, want text", asst.segments[0].kind)
-	}
-	if asst.segments[1].kind != segmentKindTool {
-		t.Fatalf("segments[1].kind = %v, want tool", asst.segments[1].kind)
-	}
-	if asst.segments[2].kind != segmentKindText {
-		t.Fatalf("segments[2].kind = %v, want text", asst.segments[2].kind)
-	}
-	if got := asst.segments[0].text.text; got != "" {
-		t.Fatalf("stale text segment = %q, want empty", got)
-	}
-	if got := asst.segments[2].text.text; got != "final" {
-		t.Fatalf("last text segment = %q, want final", got)
-	}
-	if got := asst.finalText; got != "final" {
-		t.Fatalf("finalText = %q, want final", got)
-	}
-	if got := asst.streamedText(); got != "final" {
-		t.Fatalf("streamedText = %q, want final", got)
+			if len(asst.segments) != len(tt.wantSegments) {
+				t.Fatalf("segments = %d, want %d", len(asst.segments), len(tt.wantSegments))
+			}
+			for i, want := range tt.wantSegments {
+				seg := asst.segments[i]
+				if i == 1 {
+					if seg.kind != segmentKindTool {
+						t.Fatalf("segments[1].kind = %v, want tool", seg.kind)
+					}
+					continue
+				}
+				if seg.kind != segmentKindText || seg.text.text != want {
+					t.Fatalf("segments[%d] = (%v, %q), want text %q", i, seg.kind, seg.text.text, want)
+				}
+			}
+			if want := tt.wantSegments[0] + tt.wantSegments[2]; asst.finalText != want {
+				t.Fatalf("finalText = %q, want %q", asst.finalText, want)
+			}
+		})
 	}
 }
-
 func TestAssistantFinishToolKeepsTerminalStatus(t *testing.T) {
 	tests := []struct {
 		name   string

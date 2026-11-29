@@ -41,6 +41,7 @@ const (
 	toolStatusRunning
 	toolStatusDone
 	toolStatusError
+	toolStatusStopped
 )
 
 type finalSource int
@@ -91,14 +92,13 @@ type userBlock struct {
 }
 
 type assistantBlock struct {
-	id            string
-	status        assistantStatus
-	segments      []assistantSegment
-	createdAt     time.Time
-	completedAt   time.Time
-	finalText     string
-	finalConflict bool
-	finalSource   finalSource
+	id          string
+	status      assistantStatus
+	segments    []assistantSegment
+	createdAt   time.Time
+	completedAt time.Time
+	finalText   string
+	finalSource finalSource
 }
 
 type assistantSegment struct {
@@ -281,66 +281,57 @@ func (a *assistantBlock) streamedText() string {
 	return builder.String()
 }
 
-func (a *assistantBlock) setFinalText(source finalSource, final string, ts time.Time) bool {
-	merged, conflict := mergeFinalText(a.streamedText(), final)
-	a.finalText = merged
-	a.finalConflict = conflict
+func (a *assistantBlock) setFinalText(source finalSource, final string, ts time.Time) {
+	a.applyFinalText(final, ts)
+	a.finalText = a.streamedText()
 	a.finalSource = source
 	a.setStatusIfNonTerminal(assistantStatusDone)
 	a.completedAt = ts
-	if !a.applyFinalTextSegment(merged, ts) {
-		a.finalConflict = true
-		conflict = true
-	}
-	return conflict
 }
 
-func (a *assistantBlock) applyFinalTextSegment(text string, ts time.Time) bool {
-	lastText := -1
-	for i := range a.segments {
-		if a.segments[i].kind == segmentKindText && a.segments[i].text != nil {
-			lastText = i
+// applyFinalText reconciles the authoritative final reply with streamed text.
+// final is either the whole turn's text or only the closing answer after the
+// last tool call; text streamed before tool calls is kept in place either way.
+func (a *assistantBlock) applyFinalText(final string, ts time.Time) {
+	streamed := a.streamedText()
+	if final == "" || strings.HasPrefix(streamed, final) {
+		return
+	}
+	answer := a.answerSegment()
+	if rest, ok := strings.CutPrefix(final, streamed); ok && streamed != "" {
+		if answer != nil {
+			answer.text.text += rest
+			answer.updatedAt = ts
+			return
 		}
-	}
-	if lastText >= 0 {
-		prefixBeforeLast := a.textBeforeSegment(lastText)
-		suffix, ok := strings.CutPrefix(text, prefixBeforeLast)
-		if !ok {
-			suffix = text
-			a.clearTextBeforeSegment(lastText, ts)
+		final = rest
+	} else if answer != nil {
+		if !strings.HasPrefix(answer.text.text, final) {
+			answer.text.text = final
+			answer.updatedAt = ts
 		}
-		a.segments[lastText].text.text = suffix
-		a.segments[lastText].updatedAt = ts
-		return ok
+		return
 	}
-	if text != "" {
-		a.segments = append(a.segments, assistantSegment{
-			kind:      segmentKindText,
-			createdAt: ts,
-			updatedAt: ts,
-			text:      &textSegment{text: text},
-		})
-	}
-	return true
+	a.segments = append(a.segments, assistantSegment{
+		kind:      segmentKindText,
+		createdAt: ts,
+		updatedAt: ts,
+		text:      &textSegment{text: final},
+	})
 }
 
-func (a *assistantBlock) textBeforeSegment(segmentIndex int) string {
-	var builder strings.Builder
-	for i := 0; i < segmentIndex; i++ {
-		if a.segments[i].kind == segmentKindText && a.segments[i].text != nil {
-			builder.WriteString(a.segments[i].text.text)
+// answerSegment returns the last text segment after the last tool call.
+func (a *assistantBlock) answerSegment() *assistantSegment {
+	for i := len(a.segments) - 1; i >= 0; i-- {
+		seg := &a.segments[i]
+		if seg.kind == segmentKindTool {
+			return nil
+		}
+		if seg.kind == segmentKindText && seg.text != nil {
+			return seg
 		}
 	}
-	return builder.String()
-}
-
-func (a *assistantBlock) clearTextBeforeSegment(segmentIndex int, ts time.Time) {
-	for i := 0; i < segmentIndex; i++ {
-		if a.segments[i].kind == segmentKindText && a.segments[i].text != nil {
-			a.segments[i].text.text = ""
-			a.segments[i].updatedAt = ts
-		}
-	}
+	return nil
 }
 
 func (a *assistantBlock) upsertToolStart(id, name string, args map[string]any, startedAt time.Time) *toolCallSegment {
@@ -437,6 +428,26 @@ func (a *assistantBlock) touchSegment(index int, ts time.Time) {
 	}
 }
 
+// finishTurn freezes any unconfirmed tool calls when their enclosing turn stops.
+func (a *assistantBlock) finishTurn(status assistantStatus, at time.Time) {
+	a.status = status
+	a.completedAt = at
+	if status != assistantStatusError && status != assistantStatusCancelled {
+		return
+	}
+	for i := range a.segments {
+		call := a.segments[i].tool
+		if call == nil || isSettledToolStatus(call.status) {
+			continue
+		}
+		call.status = toolStatusStopped
+		call.endedAt = at
+		if !at.IsZero() && !call.startedAt.IsZero() {
+			call.durationMs = at.Sub(call.startedAt).Milliseconds()
+		}
+	}
+}
+
 func (a *assistantBlock) setStatusIfNonTerminal(status assistantStatus) {
 	if isTerminalAssistantStatus(a.status) {
 		return
@@ -454,7 +465,7 @@ func isTerminalAssistantStatus(status assistantStatus) bool {
 }
 
 func isSettledToolStatus(status toolStatus) bool {
-	return status == toolStatusDone || status == toolStatusError
+	return status == toolStatusDone || status == toolStatusError || status == toolStatusStopped
 }
 
 func (a *assistantBlock) findTool(id, name string) *toolCallSegment {
@@ -499,18 +510,25 @@ func (a *assistantBlock) hasRunningTool() bool {
 	return false
 }
 
-func mergeFinalText(streamed, final string) (string, bool) {
-	if final == "" {
-		return streamed, false
+// turnDuration uses whole seconds so the status line stays still between ticks.
+func turnDuration(d time.Duration) string {
+	return max(time.Duration(0), d.Truncate(time.Second)).String()
+}
+
+func (a *assistantBlock) keepTiming() bool {
+	if a.createdAt.IsZero() || a.completedAt.IsZero() || a.completedAt.Before(a.createdAt) {
+		return false
 	}
-	if streamed == "" {
-		return final, false
+	return a.status == assistantStatusCancelled || a.status == assistantStatusError || a.status == assistantStatusDone && a.completedAt.Sub(a.createdAt) > time.Minute
+}
+
+func (a *assistantBlock) timingSummary() string {
+	label := "Worked for "
+	switch a.status {
+	case assistantStatusError:
+		label = "Failed after "
+	case assistantStatusCancelled:
+		label = "Stopped after "
 	}
-	if strings.HasPrefix(final, streamed) {
-		return final, false
-	}
-	if strings.HasPrefix(streamed, final) {
-		return streamed, false
-	}
-	return final, true
+	return label + turnDuration(a.completedAt.Sub(a.createdAt)) + " · " + a.completedAt.Local().Format("15:04")
 }

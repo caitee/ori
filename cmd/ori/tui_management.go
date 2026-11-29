@@ -8,7 +8,7 @@ import (
 
 	appcore "ori/internal/app"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -35,14 +35,14 @@ func (m *interactiveModel) openManagementPanel(kind string) {
 	m.viewVersion++
 }
 
-func (m *interactiveModel) handleManagementPanelKey(msg tea.KeyMsg) (bool, tea.Cmd) {
+func (m *interactiveModel) handleManagementPanelKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	if m.panel == nil {
 		return false, nil
 	}
 	if m.panel.editingKey != "" {
 		return true, m.handleManagementPanelEditKey(msg)
 	}
-	switch msg.Type {
+	switch msg.Code {
 	case tea.KeyEsc:
 		m.panel = nil
 		m.focus = focusInput
@@ -74,25 +74,23 @@ func (m *interactiveModel) handleManagementPanelKey(msg tea.KeyMsg) (bool, tea.C
 	return true, nil
 }
 
-func (m *interactiveModel) handleManagementPanelEditKey(msg tea.KeyMsg) tea.Cmd {
-	switch msg.Type {
-	case tea.KeyEsc:
+func (m *interactiveModel) handleManagementPanelEditKey(msg tea.KeyPressMsg) tea.Cmd {
+	switch msg.Keystroke() {
+	case "esc":
 		m.panel.editingKey = ""
 		m.panel.editValue = ""
 		m.focus = focusOverlay
-	case tea.KeyEnter:
+	case "enter":
 		m.panel.configDraft[m.panel.editingKey] = m.panel.editValue
 		m.panel.editingKey = ""
 		m.panel.editValue = ""
-	case tea.KeyBackspace, tea.KeyCtrlH:
+	case "backspace", "ctrl+h":
 		runes := []rune(m.panel.editValue)
 		if len(runes) > 0 {
 			m.panel.editValue = string(runes[:len(runes)-1])
 		}
 	default:
-		if msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace {
-			m.panel.editValue += msg.String()
-		}
+		m.panel.editValue += msg.Text
 	}
 	m.viewVersion++
 	return nil
@@ -476,6 +474,9 @@ func (m *interactiveModel) resumeSelectedSession() tea.Cmd {
 	}
 	m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, "resumed "+item.Key, now)
 	m.pendingPrompts = nil
+	m.runSubmittedAt = time.Time{}
+	m.stopRequested = false
+	m.runtimeStarted = false
 	m.sessionKey = item.Key
 	m.chatID = chatIDForSessionKey(item.Key)
 	m.subscribeRuntimeEvents(item.Key)

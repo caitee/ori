@@ -9,7 +9,7 @@ import (
 	appcore "ori/internal/app"
 	"ori/internal/bus"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -102,10 +102,14 @@ func parseViewCommandMode(input string) (transcriptViewMode, bool) {
 
 func (m *interactiveModel) submitPrompt(displayContent, dispatchContent string) tea.Cmd {
 	m.mu.Lock()
+	submitted := time.Now()
 	waiting := m.waiting
-	m.pendingPrompts = append(m.pendingPrompts, submittedPrompt{input: dispatchContent, display: displayContent, shown: !waiting})
+	m.pendingPrompts = append(m.pendingPrompts, submittedPrompt{submittedAt: submitted, input: dispatchContent, display: displayContent, shown: !waiting})
 	if !waiting {
-		m.beginPromptForTranscript(displayContent)
+		m.runtimeStarted = false
+		m.stopRequested = false
+		m.runSubmittedAt = submitted
+		m.beginPromptForTranscript(displayContent, submitted)
 	}
 	m.mu.Unlock()
 
@@ -114,6 +118,7 @@ func (m *interactiveModel) submitPrompt(displayContent, dispatchContent string) 
 		SenderID:   "user",
 		ChatID:     m.chatID,
 		Content:    dispatchContent,
+		Timestamp:  submitted,
 		SessionKey: m.sessionKey,
 	})
 
@@ -123,8 +128,8 @@ func (m *interactiveModel) submitPrompt(displayContent, dispatchContent string) 
 	return m.tickSpinner()
 }
 
-func (m *interactiveModel) beginPromptForTranscript(displayContent string) {
-	m.beginTranscriptPrompt(displayContent, time.Now())
+func (m *interactiveModel) beginPromptForTranscript(displayContent string, submitted time.Time) {
+	m.beginTranscriptPrompt(displayContent, submitted)
 	m.spinnerIdx = 0
 	m.refreshTranscriptViewport()
 	m.viewVersion++

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	appcore "ori/internal/app"
@@ -62,6 +63,7 @@ func (m *interactiveModel) reduceRuntimeEvent(ev runtime.Event) bool {
 			if user, ok := msg.(llm.UserMessage); ok {
 				text := contentsToString(user.Content)
 				display := text
+				started := ev.Timestamp
 				if len(m.pendingPrompts) > 0 && m.pendingPrompts[0].input == text {
 					pending := m.pendingPrompts[0]
 					m.pendingPrompts = m.pendingPrompts[1:]
@@ -69,11 +71,12 @@ func (m *interactiveModel) reduceRuntimeEvent(ev runtime.Event) bool {
 						return false
 					}
 					display = pending.display
+					started = pending.submittedAt
 				}
 				if prior := m.transcript.activeAssistant(); prior != nil && !isTerminalAssistantStatus(prior.status) {
 					prior.setFinalText(finalSourceRuntime, prior.streamedText(), ev.Timestamp)
 				}
-				m.beginTranscriptPrompt(display, ev.Timestamp)
+				m.beginTranscriptPrompt(display, started)
 				return true
 			}
 		}
@@ -158,16 +161,19 @@ func (m *interactiveModel) reduceRuntimeEvent(ev runtime.Event) bool {
 			return false
 		}
 		text, reasoning := appcore.ExtractFinalAssistant(data.Messages)
-		return m.finalizeTranscriptAssistantAt(text, reasoning, finalSourceRuntime, ev.Timestamp)
+		var reason llm.StopReason
+		if n := len(data.Messages); n > 0 {
+			last, _ := runtime.Unwrap(data.Messages[n-1])
+			if reply, ok := last.(llm.AssistantMessage); ok {
+				reason = reply.StopReason
+			}
+		}
+		return m.finalizeTranscriptAssistantAt(text, reasoning, reason, finalSourceRuntime, ev.Timestamp)
 	}
 	return false
 }
 
-func (m *interactiveModel) finalizeTranscriptAssistant(content, reasoning string, source finalSource) bool {
-	return m.finalizeTranscriptAssistantAt(content, reasoning, source, time.Now())
-}
-
-func (m *interactiveModel) finalizeTranscriptAssistantAt(content, reasoning string, source finalSource, ts time.Time) bool {
+func (m *interactiveModel) finalizeTranscriptAssistantAt(content, reasoning string, reason llm.StopReason, source finalSource, ts time.Time) bool {
 	asst := m.ensureTranscriptAssistant(ts)
 	if asst.status == assistantStatusError || asst.status == assistantStatusCancelled {
 		return false
@@ -175,33 +181,41 @@ func (m *interactiveModel) finalizeTranscriptAssistantAt(content, reasoning stri
 	if reasoning != "" && !assistantHasReasoningText(asst, reasoning) {
 		asst.appendReasoningDelta(reasoning, ts)
 	}
-	asst.setFinalText(source, content, ts)
-	if asst.status == assistantStatusDone {
-		m.status = "done"
-		m.active = false
-		m.waiting = false
-		m.responseReceived = true
+	status := completedAssistantStatus(reason)
+	if status != assistantStatusDone {
+		// A cancellation/error reply can contain only a diagnostic even after
+		// the provider has streamed text. Keep that text in its original place.
+		if partial := asst.streamedText(); partial != "" && !strings.HasPrefix(content, partial) {
+			if status == assistantStatusError && content != "" {
+				content = partial + "\n\n" + content
+			} else {
+				content = partial
+			}
+		}
+		m.pendingPrompts = nil
 	}
+	asst.setFinalText(source, content, ts)
+	asst.finishTurn(status, ts)
+	m.stopRequested = false
+	m.runtimeStarted = false
+	m.status = transcriptStatusString(status)
+	m.active = false
+	m.waiting = false
+	m.responseReceived = true
 	return true
 }
 
-func (m *interactiveModel) finalizeTranscriptFromOutbound(content, reasoning string, fromAgentEventFinal bool) bool {
+func (m *interactiveModel) finalizeTranscriptFromOutbound(content, reasoning string, reason llm.StopReason) bool {
 	asst := m.transcript.activeAssistant()
-	if asst != nil {
-		if asst.status == assistantStatusError || asst.status == assistantStatusCancelled {
-			return false
-		}
-		if asst.status == assistantStatusDone && asst.finalSource == finalSourceRuntime {
-			return false
-		}
+	if asst != nil && isTerminalAssistantStatus(asst.status) {
+		return false
 	}
-	return m.finalizeTranscriptAssistant(content, reasoning, finalSourceFallback)
+	return m.finalizeTranscriptAssistantAt(content, reasoning, reason, finalSourceFallback, time.Now())
 }
 
 func (m *interactiveModel) cancelActiveAssistant() {
 	if asst := m.transcript.activeAssistant(); asst != nil {
-		asst.status = assistantStatusCancelled
-		asst.completedAt = time.Now()
+		asst.finishTurn(assistantStatusCancelled, time.Now())
 	}
 	m.active = false
 	m.waiting = false
@@ -268,34 +282,40 @@ func transcriptFromSessionMessages(messages []appcore.SessionMessageView, ts tim
 		return fmt.Sprintf("%s-%d", prefix, nextID)
 	}
 	var currentAssistant *assistantBlock
+	var started time.Time
 	toolCalls := map[string]*assistantBlock{}
 	ensureAssistant := func() *assistantBlock {
 		if currentAssistant == nil {
-			currentAssistant = tr.appendAssistantBlock(newID("assistant"), ts)
+			currentAssistant = tr.appendAssistantBlock(newID("assistant"), started)
 		}
 		return currentAssistant
 	}
 
 	for _, msg := range messages {
+		eventTime := msg.Timestamp
+		if eventTime.IsZero() {
+			eventTime = ts
+		}
 		switch msg.Role {
 		case "user":
-			tr.appendUserBlock(newID("user"), msg.Content, ts)
+			started = msg.Timestamp
+			tr.appendUserBlock(newID("user"), msg.Content, eventTime)
 			currentAssistant = nil
 		case "assistant":
 			currentAssistant = ensureAssistant()
 			if msg.Reasoning != "" {
-				currentAssistant.appendReasoningDelta(msg.Reasoning, ts)
+				currentAssistant.appendReasoningDelta(msg.Reasoning, eventTime)
 			}
 			if msg.Content != "" {
-				currentAssistant.appendTextDelta(msg.Content, ts)
+				currentAssistant.appendTextDelta(msg.Content, eventTime)
 			}
 			for _, call := range msg.ToolCalls {
-				currentAssistant.upsertToolStart(call.ID, call.Name, call.Arguments, ts)
+				currentAssistant.upsertToolStart(call.ID, call.Name, call.Arguments, msg.CompletedAt)
 				if call.ID != "" {
 					toolCalls[call.ID] = currentAssistant
 				}
 			}
-			markSessionAssistantDone(currentAssistant, ts)
+			currentAssistant.finishTurn(completedAssistantStatus(msg.StopReason), msg.CompletedAt)
 		case "tool", "tool_result", "toolResult":
 			target := toolCalls[msg.ToolCallID]
 			if target == nil {
@@ -304,8 +324,13 @@ func transcriptFromSessionMessages(messages []appcore.SessionMessageView, ts tim
 			if target == nil {
 				target = ensureAssistant()
 			}
-			target.finishTool(msg.ToolCallID, msg.Name, msg.Content, false, ts)
-			markSessionAssistantDone(target, ts)
+			target.finishTool(msg.ToolCallID, msg.Name, msg.Content, msg.IsError, msg.CompletedAt)
+			if target.completedAt.Before(msg.CompletedAt) {
+				target.completedAt = msg.CompletedAt
+			}
+			if !isTerminalAssistantStatus(target.status) {
+				target.status = assistantStatusDone
+			}
 		default:
 			message := msg.Content
 			if msg.Role != "" {
@@ -319,10 +344,13 @@ func transcriptFromSessionMessages(messages []appcore.SessionMessageView, ts tim
 	return tr
 }
 
-func markSessionAssistantDone(asst *assistantBlock, ts time.Time) {
-	if asst == nil {
-		return
+func completedAssistantStatus(reason llm.StopReason) assistantStatus {
+	switch reason {
+	case llm.StopReasonAborted:
+		return assistantStatusCancelled
+	case llm.StopReasonError:
+		return assistantStatusError
+	default:
+		return assistantStatusDone
 	}
-	asst.status = assistantStatusDone
-	asst.completedAt = ts
 }

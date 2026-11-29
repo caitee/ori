@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io/fs"
 	"mime"
@@ -174,14 +175,11 @@ func (t *ReadFileTool) Execute(ctx context.Context, _ string, params map[string]
 
 	info, err := root.Stat(resolvedPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return tool.PlainTextResult(fmt.Sprintf("Error: File not found: %s", path)), nil
-		}
 		return nil, err
 	}
 
 	if info.IsDir() {
-		return tool.PlainTextResult(fmt.Sprintf("Error: Not a file: %s", path)), nil
+		return nil, fmt.Errorf("%s is a directory", path)
 	}
 
 	raw, err := fs.ReadFile(root.FS(), resolvedPath)
@@ -203,7 +201,7 @@ func (t *ReadFileTool) Execute(ctx context.Context, _ string, params map[string]
 	// Try UTF-8 text
 	text := string(raw)
 	if !isValidUTF8(raw) {
-		return tool.PlainTextResult(fmt.Sprintf("Error: Cannot read binary file %s (MIME: %s). Only UTF-8 text and images are supported.", path, mimeType)), nil
+		return nil, fmt.Errorf("cannot read binary file %s (MIME: %s). Only UTF-8 text and images are supported", path, mimeType)
 	}
 
 	lines := strings.Split(text, "\n")
@@ -213,7 +211,7 @@ func (t *ReadFileTool) Execute(ctx context.Context, _ string, params map[string]
 		offset = 1
 	}
 	if offset > total {
-		return tool.PlainTextResult(fmt.Sprintf("Error: offset %d is beyond end of file (%d lines)", offset, total)), nil
+		return nil, fmt.Errorf("offset %d is beyond end of file (%d lines)", offset, total)
 	}
 
 	start := offset - 1
@@ -367,10 +365,6 @@ func (t *EditFileTool) Execute(ctx context.Context, _ string, params map[string]
 		return nil, err
 	}
 
-	if _, err := root.Stat(resolvedPath); os.IsNotExist(err) {
-		return tool.PlainTextResult(fmt.Sprintf("Error: File not found: %s", path)), nil
-	}
-
 	raw, err := fs.ReadFile(root.FS(), resolvedPath)
 	if err != nil {
 		return nil, err
@@ -385,11 +379,11 @@ func (t *EditFileTool) Execute(ctx context.Context, _ string, params map[string]
 	match, count := findMatch(content, oldTextNorm)
 
 	if match == "" {
-		return tool.PlainTextResult(t.notFoundMsg(oldText, content, path)), nil
+		return nil, errors.New(t.notFoundMsg(oldText, content, path))
 	}
 
 	if count > 1 && !replaceAll {
-		return tool.PlainTextResult(fmt.Sprintf("Warning: old_text appears %d times. Provide more context to make it unique, or set replace_all=true.", count)), nil
+		return nil, fmt.Errorf("old_text appears %d times. Provide more context to make it unique, or set replace_all=true", count)
 	}
 
 	var newContent string
@@ -469,7 +463,7 @@ func (t *EditFileTool) notFoundMsg(oldText, content, path string) string {
 	window := len(oldLines)
 
 	if window <= 0 || len(lines) == 0 {
-		return fmt.Sprintf("Error: old_text not found in %s. Verify the file content.", path)
+		return fmt.Sprintf("old_text not found in %s. Verify the file content.", path)
 	}
 
 	// Find best match using similarity
@@ -487,10 +481,10 @@ func (t *EditFileTool) notFoundMsg(oldText, content, path string) string {
 
 	if bestRatio > 0.5 {
 		diff := unifiedDiff(oldLines, lines[bestStart:bestStart+window], path)
-		return fmt.Sprintf("Error: old_text not found in %s.\nBest match (%d%% similar) at line %d:\n%s",
+		return fmt.Sprintf("old_text not found in %s.\nBest match (%d%% similar) at line %d:\n%s",
 			path, int(bestRatio*100), bestStart+1, diff)
 	}
-	return fmt.Sprintf("Error: old_text not found in %s. No similar text found. Verify the file content.", path)
+	return fmt.Sprintf("old_text not found in %s. No similar text found. Verify the file content.", path)
 }
 
 func max(a, b int) int {
@@ -586,14 +580,11 @@ func (t *ListDirTool) Execute(ctx context.Context, _ string, params map[string]a
 
 	info, err := root.Stat(resolvedPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return tool.PlainTextResult(fmt.Sprintf("Error: Directory not found: %s", path)), nil
-		}
 		return nil, err
 	}
 
 	if !info.IsDir() {
-		return tool.PlainTextResult(fmt.Sprintf("Error: Not a directory: %s", path)), nil
+		return nil, fmt.Errorf("%s is not a directory", path)
 	}
 
 	var entries []string
@@ -715,7 +706,7 @@ func (t *GlobTool) Execute(ctx context.Context, _ string, params map[string]any,
 
 	info, err := root.Stat(resolvedPath)
 	if err != nil {
-		return tool.PlainTextResult(fmt.Sprintf("Error: Path not found: %s", path)), nil
+		return nil, err
 	}
 
 	if !info.IsDir() {
@@ -828,7 +819,7 @@ func (t *FindTool) Execute(ctx context.Context, _ string, params map[string]any,
 
 	info, err := root.Stat(resolvedPath)
 	if err != nil {
-		return tool.PlainTextResult(fmt.Sprintf("Error: Path not found: %s", path)), nil
+		return nil, err
 	}
 
 	if !info.IsDir() {

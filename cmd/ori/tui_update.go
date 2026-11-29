@@ -10,14 +10,19 @@ import (
 	"ori/internal/runtime"
 	"ori/internal/tool"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 func (m *interactiveModel) tickSpinner() tea.Cmd {
-	return func() tea.Msg {
-		time.Sleep(time.Second / 10)
-		return spinnerTickMsg{}
+	if m.tickPending || !m.waiting {
+		return nil
 	}
+	m.tickPending = true
+	delay := 180 * time.Millisecond
+	if m.status == "responding" {
+		delay = time.Second
+	}
+	return tea.Tick(delay, func(time.Time) tea.Msg { return spinnerTickMsg{} })
 }
 
 func (m *interactiveModel) deferResponse(msg responseMsg) tea.Cmd {
@@ -36,25 +41,21 @@ func (m *interactiveModel) deferResponse(msg responseMsg) tea.Cmd {
 func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case spinnerTickMsg:
-		m.mu.Lock()
-		waiting := m.waiting
-		if waiting {
+		m.tickPending = false
+		if m.waiting && m.status != "responding" {
 			m.spinnerIdx = (m.spinnerIdx + 1) % len(spinnerFrames)
-			if m.hasRunningTranscriptTool() {
-				m.refreshTranscriptViewportForRepaint()
-			}
 		}
-		m.mu.Unlock()
-		if waiting {
-			return m, m.tickSpinner()
-		}
-		return m, nil
+		return m, m.tickSpinner()
 
 	case responseMsg:
 		if (msg.sessionKey != "" && msg.sessionKey != m.sessionKey) || (msg.chatID != "" && msg.chatID != m.chatID) {
 			return m, nil
 		}
 		m.mu.Lock()
+		if !msg.submittedAt.IsZero() && msg.submittedAt.Before(m.runSubmittedAt) {
+			m.mu.Unlock()
+			return m, nil
+		}
 		if msg.toolMessage {
 			m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, msg.content, time.Now())
 			m.refreshTranscriptViewport()
@@ -65,11 +66,11 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// If the runtime event stream is still expected to produce the final,
 		// defer the outbound-based finalization by 100ms so the UI preserves
 		// the richer agent_end path.
-		if msg.agentEventFinal && !msg.fallback && m.active && !m.responseReceived {
+		if (msg.agentEventFinal || (m.runtimeStarted && msg.stopReason != "")) && !msg.fallback && m.active && !m.responseReceived {
 			m.mu.Unlock()
 			return m, m.deferResponse(msg)
 		}
-		if m.finalizeTranscriptFromOutbound(msg.content, msg.reasoning, msg.agentEventFinal) {
+		if m.finalizeTranscriptFromOutbound(msg.content, msg.reasoning, msg.stopReason) {
 			m.refreshTranscriptViewport()
 			m.viewVersion++
 		}
@@ -77,27 +78,45 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case runtimeEventMsg:
-		if msg.ev.SessionID != "" && msg.ev.SessionID != m.sessionKey {
+		if (msg.ev.SessionID != "" && msg.ev.SessionID != m.sessionKey) || (!msg.ev.Timestamp.IsZero() && msg.ev.Timestamp.Before(m.runSubmittedAt)) {
 			return m, nil
 		}
 		m.mu.Lock()
+		if m.active && !m.runtimeStarted {
+			m.runtimeStarted = true
+			if m.stopRequested {
+				m.abortCurrentRun()
+			}
+		}
 		if m.reduceRuntimeEvent(msg.ev) {
 			m.refreshTranscriptViewport()
 			m.viewVersion++
 		}
 		m.mu.Unlock()
-		return m, nil
+		return m, m.tickSpinner()
 
 	case tea.WindowSizeMsg:
+		m.terminalHeight = msg.Height
 		m.resizeTranscriptViewport(msg.Width, transcriptViewportHeightFor(msg.Height))
 		return m, nil
 
-	case tea.MouseMsg:
+	case tea.PasteMsg:
+		if m.panel != nil {
+			if m.panel.editingKey != "" {
+				m.panel.editValue += strings.Join(strings.FieldsFunc(msg.Content, func(r rune) bool { return r == '\r' || r == '\n' }), " ")
+				m.viewVersion++
+			}
+			return m, nil
+		}
+		if m.focus != focusInput {
+			return m, nil
+		}
+	case tea.MouseWheelMsg:
 		return m.handleMouse(msg)
 
-	case tea.KeyMsg:
-		switch msg.Type {
-		case tea.KeyCtrlC, tea.KeyCtrlD:
+	case tea.KeyPressMsg:
+		switch msg.Keystroke() {
+		case "ctrl+c", "ctrl+d":
 			if m.active {
 				m.cancelActiveAssistant()
 				m.quitting = true
@@ -117,25 +136,28 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if m.focus == focusTranscript {
-			if msg.Type == tea.KeyEsc {
+			if msg.Code == tea.KeyEsc {
 				m.focus = focusInput
 				m.viewVersion++
 				return m, nil
 			}
 			return m, m.scrollTranscriptViewport(msg)
 		}
-		switch msg.Type {
+		switch msg.Code {
 		case tea.KeyPgUp, tea.KeyPgDown:
 			m.focus = focusTranscript
 			return m, m.scrollTranscriptViewport(msg)
 		case tea.KeyEsc:
-			if m.focus == focusTranscript {
-				m.focus = focusInput
+			if m.active && !m.stopRequested {
+				m.stopRequested = true
+				if m.runtimeStarted {
+					m.abortCurrentRun()
+				}
 				m.viewVersion++
-				return m, nil
 			}
+			return m, nil
 		}
-		switch msg.Type {
+		switch msg.Code {
 		case tea.KeyTab:
 			if m.waiting {
 				return m, nil
@@ -158,6 +180,9 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, cmd
 			}
 		case tea.KeyEnter:
+			if m.active && m.stopRequested {
+				return m, nil
+			}
 			return m.handleEnter()
 		}
 	}
@@ -166,18 +191,18 @@ func (m *interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m *interactiveModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if !isTranscriptWheelMouse(msg) {
+func (m *interactiveModel) handleMouse(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
+	if msg.Button != tea.MouseWheelUp && msg.Button != tea.MouseWheelDown {
 		return m, nil
 	}
 	if m.panel != nil {
 		return m, nil
 	}
-	return m, m.scrollTranscriptViewport(normalizeTranscriptWheelMouse(msg))
+	return m, m.scrollTranscriptViewport(msg)
 }
 
-func (m *interactiveModel) handleTranscriptArrowKey(msg tea.KeyMsg) (tea.Cmd, bool) {
-	switch msg.Type {
+func (m *interactiveModel) handleTranscriptArrowKey(msg tea.KeyPressMsg) (tea.Cmd, bool) {
+	switch msg.Code {
 	case tea.KeyUp, tea.KeyDown:
 		return m.scrollTranscriptViewport(msg), true
 	default:
@@ -186,7 +211,7 @@ func (m *interactiveModel) handleTranscriptArrowKey(msg tea.KeyMsg) (tea.Cmd, bo
 }
 
 func (m *interactiveModel) scrollTranscriptViewport(msg tea.Msg) tea.Cmd {
-	if m.viewport.Width <= 0 || m.viewport.Height <= 0 {
+	if m.viewport.Width() <= 0 || m.viewport.Height() <= 0 {
 		m.resizeTranscriptViewport(getTerminalWidth(), transcriptViewportHeight())
 	}
 	var cmd tea.Cmd
@@ -196,32 +221,6 @@ func (m *interactiveModel) scrollTranscriptViewport(msg tea.Msg) tea.Cmd {
 	}
 	m.viewVersion++
 	return cmd
-}
-
-func isTranscriptWheelMouse(msg tea.MouseMsg) bool {
-	switch msg.Button {
-	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
-		return true
-	}
-	switch msg.Type {
-	case tea.MouseWheelUp, tea.MouseWheelDown:
-		return true
-	default:
-		return false
-	}
-}
-
-func normalizeTranscriptWheelMouse(msg tea.MouseMsg) tea.MouseMsg {
-	if msg.Button != tea.MouseButtonNone {
-		return msg
-	}
-	switch msg.Type {
-	case tea.MouseWheelUp:
-		msg.Button = tea.MouseButtonWheelUp
-	case tea.MouseWheelDown:
-		msg.Button = tea.MouseButtonWheelDown
-	}
-	return msg
 }
 
 func (m *interactiveModel) handleEnter() (tea.Model, tea.Cmd) {
@@ -274,9 +273,12 @@ func cloneToolArgs(args map[string]any) map[string]any {
 	return out
 }
 
-func (m *interactiveModel) hasRunningTranscriptTool() bool {
-	asst := m.transcript.activeAssistant()
-	return asst != nil && asst.hasRunningTool()
+// Abort only after the dispatcher has reserved this run. Esc may arrive
+// before the inbound message has reached it.
+func (m *interactiveModel) abortCurrentRun() {
+	if m.dispatcher != nil {
+		m.dispatcher.AbortSession(m.sessionKey)
+	}
 }
 
 // outboundFromAgentEventFinal reports whether an outbound message came from

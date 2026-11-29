@@ -37,6 +37,8 @@ type OutboundMessage struct {
 }
 
 const (
+	// OutboundMetadataPromptTime identifies the submission that started the run.
+	OutboundMetadataPromptTime = "prompt_time"
 	// OutboundMetadataToolMessage marks an explicit message sent during tool execution.
 	OutboundMetadataToolMessage = "tool_message"
 	// OutboundMetadataAgentEventFinal marks an outbound response whose final

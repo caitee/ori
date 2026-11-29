@@ -78,20 +78,16 @@ func (p *transcriptPersister) handle(e runtime.Event) {
 	case llm.UserMessage:
 		p.append(session.Message{Role: "user", Content: m.Content, Timestamp: m.Timestamp})
 	case llm.AssistantMessage:
-		p.appendAssistant(m)
+		msg := session.FromAssistant(m)
+		msg.CompletedAt = e.Timestamp
+		p.append(msg)
 	case llm.ToolResultMessage:
-		p.appendToolResult(m)
+		msg := session.FromToolResult(m)
+		msg.CompletedAt = e.Timestamp
+		p.append(msg)
 	default:
 		slog.Debug("transcriptPersister: skipping unknown message type", "kind", e.Kind)
 	}
-}
-
-func (p *transcriptPersister) appendAssistant(m llm.AssistantMessage) {
-	p.append(session.FromAssistant(m))
-}
-
-func (p *transcriptPersister) appendToolResult(m llm.ToolResultMessage) {
-	p.append(session.FromToolResult(m))
 }
 
 func (p *transcriptPersister) append(msg session.Message) {

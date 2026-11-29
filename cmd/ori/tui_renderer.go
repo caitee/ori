@@ -97,18 +97,28 @@ func (r transcriptRenderer) renderAssistantBlock(asst *assistantBlock, ctx rende
 		header += " · " + status
 	}
 	b.WriteString(spinnerStyle.Render(fitLine(header, ctx.width)))
-	if asst.finalConflict {
-		b.WriteString("\n")
-		b.WriteString(toolErrorStyle.Render(fitLine("  merge conflict resolved", ctx.width)))
-	}
 
 	renderedText := false
-	for i := range asst.segments {
-		rendered := strings.TrimRight(r.renderSegment(asst.segments[i], ctx), "\n")
+	for i := 0; i < len(asst.segments); i++ {
+		seg := asst.segments[i]
+		var rendered string
+		if ctx.viewMode == transcriptViewNormal && groupableTool(seg.tool) {
+			end := i + 1
+			for end < len(asst.segments) && groupableTool(asst.segments[end].tool) && asst.segments[end].tool.name == seg.tool.name {
+				end++
+			}
+			if end > i+1 {
+				rendered = renderToolGroup(asst.segments[i:end], ctx.width)
+				i = end - 1
+			}
+		}
+		if rendered == "" {
+			rendered = strings.TrimRight(r.renderSegment(seg, ctx), "\n")
+		}
 		if strings.TrimSpace(rendered) == "" {
 			continue
 		}
-		if asst.segments[i].kind == segmentKindText {
+		if seg.kind == segmentKindText {
 			renderedText = true
 		}
 		b.WriteString("\n")
@@ -117,6 +127,10 @@ func (r transcriptRenderer) renderAssistantBlock(asst *assistantBlock, ctx rende
 	if !renderedText && asst.finalText != "" {
 		b.WriteString("\n")
 		b.WriteString(renderMarkdownForWidth(asst.finalText, ctx.width))
+	}
+	if asst.keepTiming() {
+		b.WriteString("\n")
+		b.WriteString(waitingStyle.Render(fitLine(asst.timingSummary(), ctx.width)))
 	}
 	return b.String()
 }
@@ -182,81 +196,6 @@ func (r transcriptRenderer) renderToolSegment(tool *toolCallSegment, ctx renderC
 	return b.String()
 }
 
-func (r transcriptRenderer) renderToolSummarySegment(tool *toolCallSegment, ctx renderContext) string {
-	icon, status, iconStyle := toolSummaryStatusParts(tool, ctx)
-	name := toolSummaryName(tool)
-	header := fmt.Sprintf("  %s %s%s", icon, name, status)
-	var b strings.Builder
-	b.WriteString(iconStyle.Render(fitLine(header, ctx.width)))
-	if tool.status == toolStatusError && tool.result != "" {
-		if rendered := renderToolSummaryPreview("Error", tool.result, toolErrorStyle, ctx.width); rendered != "" {
-			b.WriteString("\n")
-			b.WriteString(rendered)
-		}
-	}
-	if tool.status == toolStatusDone && tool.result != "" {
-		if rendered := renderToolSummaryPreview("Result", tool.result, toolPreviewStyle, ctx.width); rendered != "" {
-			b.WriteString("\n")
-			b.WriteString(rendered)
-		}
-	}
-	return b.String()
-}
-
-func toolSummaryStatusParts(tool *toolCallSegment, ctx renderContext) (string, string, lipgloss.Style) {
-	if tool.status != toolStatusRunning {
-		return toolSegmentStatusParts(tool, ctx)
-	}
-	status := " running"
-	if !tool.startedAt.IsZero() {
-		elapsed := ctx.now.Sub(tool.startedAt).Milliseconds()
-		if elapsed < 0 {
-			elapsed = 0
-		}
-		status += " " + formatDuration(elapsed)
-	}
-	if size := toolSegmentResultSize(tool); size != "" {
-		status += " · " + size
-	}
-	return "●", status, toolPulseStyle
-}
-
-func toolSummaryName(tool *toolCallSegment) string {
-	name := firstNonEmpty(tool.name, "tool")
-	if tool.orphan {
-		name += " (orphan)"
-	}
-	if arg := toolSummaryArgument(tool.args); arg != "" {
-		name += " " + truncateStr(arg, 24)
-	}
-	return name
-}
-
-func toolSummaryArgument(args map[string]any) string {
-	if len(args) == 0 {
-		return ""
-	}
-	for _, key := range []string{"path", "cmd", "command"} {
-		if v, ok := args[key]; ok {
-			return formatArgValue(v)
-		}
-	}
-	if len(args) == 1 {
-		for _, v := range args {
-			return formatArgValue(v)
-		}
-	}
-	return ""
-}
-
-func renderToolSummaryPreview(label, content string, style lipgloss.Style, width int) string {
-	lines := previewLines(content)
-	if len(lines) == 0 {
-		return ""
-	}
-	return style.Render(fitPrefixedLine("    │ "+label+": ", lines[0], width))
-}
-
 func (r transcriptRenderer) renderCommandBlock(cmd *commandBlock, ctx renderContext) string {
 	if cmd == nil {
 		return ""
@@ -303,6 +242,8 @@ func toolSegmentStatusParts(tool *toolCallSegment, ctx renderContext) (string, s
 	switch tool.status {
 	case toolStatusDone:
 		return "✓", toolSegmentMetaText(tool), toolDoneStyle
+	case toolStatusStopped:
+		return "–", " stopped" + toolSegmentMetaText(tool), waitingStyle
 	case toolStatusError:
 		return "✗", toolSegmentMetaText(tool), toolErrorStyle
 	case toolStatusRunning:

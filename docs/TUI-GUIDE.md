@@ -226,13 +226,13 @@ rightWidth := availableWidth - leftWidth
 1. user block：用户输入。
 2. assistant block header：`✦ ori` 与 assistant 状态。
 3. reasoning segment：按 transcript 顺序展示；默认只显示每段 `thinking · N lines summarized` 标题，详细视图展示该段 reasoning 尾部摘要。
-4. tool segment：默认显示工具名、关键参数、状态、耗时、size 和一行结果预览；详细视图展示参数、运行中 preview、最终 result/error。
+4. tool segment：默认显示动作、目标和错误原因；详细视图展示参数、运行中 preview、最终 result/error。
 5. text segment / final text：展示 assistant 文本。
 6. command/system block：展示 slash command 结果和系统提示。
 7. footer status：展示全局状态和输入框。
 
 上面的编号描述类型层级，不代表把同类 segment 集中重排。真实渲染顺序必须以
-transcript segment 顺序为准，例如 `reasoning -> tool -> Result preview -> reasoning -> tool -> final text`。
+transcript segment 顺序为准，例如 `reasoning -> tool -> reasoning -> tool -> final text`。
 
 不要把这些层级重新合并成一段自由文本。`View()` 渲染的是 viewport 中的
 transcript 快照；已完成和进行中的内容都留在 transcript 内，不通过 `printAbove`
@@ -244,20 +244,30 @@ plain-text fallback 同时写进 transcript；fallback 文本只服务于非 TUI
 
 用户输入块不显示 `you` 标签，使用紧凑的 `› ` 前缀直接连接输入内容。这个前缀
 是用户消息与 assistant / command / system block 的主要区分；不要再额外添加
-全局左 padding，否则普通终端模式下内容会显得过度缩进。Markdown、reasoning、
+全局左 padding，否则内容会显得过度缩进。Markdown、reasoning、
 tool 详情等内部缩进仍由各自 renderer 负责。
 
 ### Viewport Shell 和滚动
 
-`ori agent` 保持普通终端屏幕，而不是 alt screen。启动 banner 会留在宿主终端
-历史中；新的可见对话仍统一进入 transcript viewport。这样可以保留启动前后的
-终端上下文，并让宿主终端继续负责原生文本选择和复制。
+`ori agent` 运行在 alt screen 上，启动 banner 是 transcript viewport 内容的第一段，
+随对话一起滚动。普通终端屏幕的 inline 模式不适合这种整帧 viewport：帧长高的过程中
+终端会把帧顶部的行挤进 scrollback，滚轮往上翻看到的是重复、残缺的旧帧，而真正的
+历史只在 viewport 里。alt screen 没有 scrollback，宽度变化时 renderer 会整屏重绘，
+不需要额外的清屏处理。退出时离开 alt screen，只在普通屏幕留下 `Goodbye!`。
+
+滚轮依赖终端的 alternate scroll（DECSET 1007，iTerm2、Terminal.app、Ghostty、
+kitty、WezTerm 等默认开启）：在 alt screen 上终端把滚轮转换成上下键，上下键再滚动
+transcript viewport。这样不需要开启鼠标上报，原生拖选复制仍然可用。
+
+输入行下方保留 `inputBottomMargin` 行空白，避免内容占满屏幕时输入框贴底。overlay、
+slash-command 候选和 "new transcript output below" 提示不计入 viewport 高度；它们
+会把帧撑高时，`View()` 从 viewport 输出顶部裁掉多余的行，保证输入行位置不变。
 
 滚动路由遵守下面的规则：
 
 - `PageUp` / `PageDown` 总是滚动 transcript viewport，并把焦点切到 transcript。
 - 上下键在没有 slash-command 候选需要移动时作为滚动 fallback；等待模型响应时也可滚动。
-- 默认不启用 Bubble Tea 鼠标上报，避免鼠标拖选被 TUI 捕获而无法复制终端文本。
+- 滚轮经终端 alternate scroll 转成上下键滚动 viewport；不启用 Bubble Tea 鼠标上报，避免鼠标拖选被 TUI 捕获而无法复制终端文本。
 - overlay 打开时，面板按键先交给 overlay，不滚背后的 transcript。
 
 viewport 高度不是固定填满屏幕。`tui_view.go` 记录终端可用上限
@@ -284,44 +294,23 @@ content 应作为普通 text segment 追加，不走 live runtime 的 `setFinalT
 
 ### 工具调用块
 
-工具调用在 `normal` 默认模式中使用紧凑摘要，并在完成后保留一行输出预览：
+默认视图用动作和目标描述工具调用。读取文件显示文件名，搜索显示关键词和范围，执行命令显示命令文本。相邻成功的同类读取或搜索可以合并；遇到错误、写入、命令、思考或回复文本就结束分组。每个失败调用单独保留一行错误原因。
 
 ```text
-  ✓ list_dir . · 0ms · 114 chars
-    │ Result: AGENTS.md
-  ● shell go test ./cmd/ori running 1.2s
+  ✓ Read main.go, config.go · 2 reads
+  ✓ Searched for spinner in cmd/ori
+  ✗ Run go test ./cmd/ori · 3s
+    │ Error: [Command exited with code 1]
 ```
 
-`detail` 详细视图使用结构化多行块：
+`/view detail` 按顺序显示每次调用，包含按键名排序的参数、运行中的输出预览、最终结果或错误。每个预览最多四行，超出时显示剩余行数。
 
-```text
-  ● shell running 1.2s
-    │ command    go test ./cmd/ori
-    │ timeout    30
-    │ Preview
-    │ ok   ori/cmd/ori  0.48s
-```
+### 轮次时间和交互
 
-约定：
-
-- `normal` 保留状态图标、工具名、短关键参数、耗时和 result/partial size。
-- `normal` 成功态最多展示 1 条 result preview；错误态最多展示 1 条 error preview。这样单次用户输入里的 `tool call -> output -> tool call` 顺序在默认视图里也可见。
-- `detail` 参数按 key 排序，保证 snapshot 和测试稳定。
-- `detail` 单值和多值参数都走 key/value 行，长 key 和长 value 必须截断到终端宽度内。
-- `tool_execution_update` 用于 `detail` 运行中 Preview；没有 partial update 的工具只显示 start/end。
-- `detail` Preview/result/error 默认展示最多 4 条非空行，超出时显示 `... N more lines`。
-- 工具块只做扫读预览，不替代完整工具结果。
-
-### 动画职责
-
-底部状态栏和工具运行态必须使用不同视觉语言：
-
-- footer 使用 `spinnerFrames` 表示全局 `waiting`、`thinking`、`responding`、`running tools`。
-- 工具运行态使用静态 pulse/dot 和 `running <duration>`，不要复用 footer spinner。
-- 工具结束后 footer 应回落到 `thinking`，除非还有其他工具仍在运行。
-
-这样用户能区分“整个 agent 正在推进”和“某个工具正在运行”，避免两个相同 spinner
-同时出现造成层级混淆。
+- 输入框上方显示当前动作及从提交开始的耗时。等待模型和工具执行时，状态行的圆点轻微变化。开始输出正文后，圆点静止，计时继续。
+- 成功轮次在一分钟以内（含一分钟）时，耗时留在输入框上方，直到下一轮提交。超过一分钟时，耗时和本地完成时刻显示在回答末尾。
+- 失败和中断的轮次始终在回答末尾保留状态、耗时及结束时刻。恢复会话时使用保存的时间，旧记录缺少完成时间时省略计时。
+- 输入框聚焦时按 Esc 停止本轮，保留已输出内容和输入草稿。面板或对话历史聚焦时，Esc 优先退出当前编辑、面板或历史浏览。
 
 ### 宽度与缓存
 
@@ -331,8 +320,7 @@ content 应作为普通 text segment 追加，不走 live runtime 的 `setFinalT
 - 不依赖终端自动换行。
 - 所有 args/result/error 行在窄终端下也不能超过 terminal width。
 - 长文本先归一化换行，再按 display width 截断。
-- 尽量让 transcript repaint 由真实内容变化触发；spinner tick 只负责全局 spinner
-  和 running tool elapsed 这种 timer-only repaint。
+- 动画 tick 仅更新底部状态行，对话历史只随内容或视图变化重绘。
 
 ### 测试要求
 
@@ -355,7 +343,7 @@ make check
 - detail 模式 reasoning live/completed/final 都只显示尾部摘要。
 - final response 不重复打印已流式展示的 text segment。
 - session replay 不重排历史 segment；assistant content、tool call/result、后续 content 必须按持久化顺序显示。
-- normal 模式工具显示紧凑摘要，成功态和错误态都最多显示 1 条 preview。
+- normal 模式工具显示紧凑摘要，相邻成功读取或搜索可以合并，错误态显示一条原因。
 - detail 模式工具参数按 key 稳定排序，并渲染为多行块。
 - detail 模式长工具 result 显示 preview 和隐藏行数。
 - `/view normal|detail` 只改变 TUI 展示密度，不改变 `/reasoning` 模型开关。
@@ -366,7 +354,7 @@ make check
 - PageUp/PageDown 和上下键 fallback 都驱动 transcript viewport；overlay 打开时按键先交给面板。
 - transcript viewport 高度随内容增长，内容少时不补满屏幕，达到终端上限后再滚动。
 - 主 transcript 和底部输入区不再额外加全局 padding；用户消息用轻量输入标记区分，不显示 `you` 标签。
-- running tool elapsed 可重绘，但 timer-only repaint 不触发 new-output 提示。
+- 等待动效保留当前滚动位置，计时刷新不会触发新内容提示。
 
 ---
 
@@ -501,7 +489,7 @@ cmd/ori/
 
 ## 常用 Tea 选项
 
-`ori agent` 保持普通终端历史可见，同时把可见对话收敛到 transcript viewport：
+`ori agent` 在 `View()` 里设置 `AltScreen = true`，把可见对话收敛到 transcript viewport：
 
 ```go
 tea.NewProgram(m,
@@ -511,7 +499,7 @@ tea.NewProgram(m,
 
 不要默认启用 Bubble Tea 鼠标上报选项。这类模式会让终端把鼠标拖选、滚轮等动作
 上报给 Bubble Tea，破坏用户在普通终端屏幕中选中复制 transcript 文本的能力。
-滚动 transcript viewport 使用 `PageUp` / `PageDown` 和上下键 fallback。不要把
+滚动 transcript viewport 使用滚轮（alternate scroll）、`PageUp` / `PageDown` 和上下键 fallback。不要把
 runtime 输出重新拆回第二套打印平面，也不要在 `View()` 之外直接打印新的可见历史。
 
 onboarding wizard 则使用替代屏幕：
@@ -522,8 +510,8 @@ tea.NewProgram(m,
 )
 ```
 
-如果新增 TUI 入口，默认先判断它是不是独立配置界面。像 onboarding 这种独立
-界面可以使用 alt screen；像 `ori agent` 这种对话界面则优先保留普通终端历史。
+新增 TUI 入口如果用整帧 viewport 管理可见内容，就放在 alt screen 上；只有把已完成
+内容交给终端 scrollback 的界面才适合 inline 模式。
 
 ---
 
@@ -553,11 +541,11 @@ type Model struct {
 
 1. **reasoning 又全量出现？** 检查 normal 是否只渲染每段标题、detail 是否只渲染尾部摘要。
 2. **thinking 标题顺序不对？** 检查 renderer 是否仍按 transcript segment 顺序遍历，不要把多段 reasoning 合并或提前。
-3. **detail 工具详情挤成一行？** 检查是否绕过了结构化 tool block renderer；normal 模式只保留一行紧凑 preview，不展开多行详情。
+3. **detail 工具详情挤成一行？** 检查是否绕过了结构化 tool block renderer；normal 模式只显示动作摘要和错误原因，不展开多行详情。
 4. **工具动画和底部动画混淆？** 工具运行态不能使用 `spinnerFrames`。
 5. **长输出导致布局跳动？** 使用 `lipgloss.Width`、`fitLine` 和 `fitPrefixedLine` 做显式截断。
 6. **最终答案重复打印？** 检查 `mergeFinalText`、runtime final 与 outbound fallback 的合并顺序。
-7. **长回答时 spinner 卡顿？** 检查是否在 tick 中重复运行完整 transcript render；只有 running tool elapsed 需要 timer-only repaint。
+7. **长回答时 spinner 卡顿？** 检查是否在 tick 中重复运行完整 transcript render。
 
 ---
 

@@ -389,7 +389,7 @@ func (d *Dispatcher) handleInbound(ctx context.Context, inbound bus.InboundMessa
 	d.mu.Lock()
 	previous := d.running[inbound.SessionKey]
 	if !inbound.Background && previous != nil && previous.accepting && previous.route == route && previous.ctx.Err() == nil {
-		msg := userPrompt(inbound.Content)
+		msg := userPrompt(inbound)
 		if previous.agent != nil {
 			previous.agent.Steer(msg)
 		} else {
@@ -416,12 +416,17 @@ func (d *Dispatcher) handleInbound(ctx context.Context, inbound bus.InboundMessa
 		if err != nil {
 			slog.Error("dispatcher: runTurn failed", "error", err, "session", inbound.SessionKey)
 			// Format error for user and publish as outbound message
+			reason := llm.StopReasonError
+			if run.ctx.Err() != nil {
+				reason = llm.StopReasonAborted
+			}
 			userMsg := errors.FormatUserMessage(err)
 			d.publish(ctx, bus.OutboundMessage{
 				SessionKey: inbound.SessionKey,
 				Channel:    inbound.Channel,
 				ChatID:     inbound.ChatID,
 				Content:    userMsg,
+				Metadata:   map[string]any{"stop_reason": string(reason), bus.OutboundMetadataPromptTime: inbound.Timestamp},
 				ReplyTo:    inbound.SenderID,
 			})
 			return

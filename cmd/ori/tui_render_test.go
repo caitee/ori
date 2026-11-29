@@ -17,13 +17,14 @@ import (
 	"ori/internal/session"
 	"ori/internal/skills"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/lipgloss"
 )
 
 func newTestModel() *interactiveModel {
 	ti := textinput.New()
+	ti.SetVirtualCursor(false)
 	ti.Focus()
 	ti.Prompt = "> "
 	return &interactiveModel{active: true, textInput: ti}
@@ -85,7 +86,7 @@ func TestSubmitPromptAppendsTranscriptBlocks(t *testing.T) {
 func TestHandleRuntimeEventUsesTranscript(t *testing.T) {
 	m := &interactiveModel{renderer: transcriptRenderer{}, focus: focusInput}
 	m.initTranscriptViewport(80, 10)
-	m.beginPromptForTranscript("hello")
+	m.beginPromptForTranscript("hello", time.Now())
 
 	cmd := m.handleRuntimeEvent(runtime.Event{
 		Kind: runtime.EventMessageUpdate,
@@ -113,7 +114,7 @@ func TestResponseMsgFinalizesTranscript(t *testing.T) {
 		focus:    focusInput,
 	}
 	m.initTranscriptViewport(80, 10)
-	m.beginPromptForTranscript("hello")
+	m.beginPromptForTranscript("hello", time.Now())
 
 	_, cmd := m.Update(responseMsg{content: "final", reasoning: "why", agentEventFinal: true, fallback: true})
 	if cmd != nil {
@@ -150,12 +151,74 @@ func TestView_RendersLiveToolCall(t *testing.T) {
 		},
 	})
 
-	view := m.View()
-	if !strings.Contains(view, "read_file") {
+	view := m.View().Content
+	if !strings.Contains(view, "Reading demo.md") {
 		t.Fatalf("expected live View to show tool name; got:\n%s", view)
 	}
-	if !strings.Contains(view, "/tmp/demo.md") {
+	if !strings.Contains(view, "Esc to stop") {
 		t.Fatalf("expected live View to show tool args; got:\n%s", view)
+	}
+}
+
+func TestInputCursorFollowsVisibleTerminalCells(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		width, pos  int
+		wantLine    string
+		wantX       int
+	}{
+		{"empty", "", 40, 0, "> Type a message...", 2},
+		{"after Chinese", "你现在", 40, 3, "> 你现在", 8},
+		{"inside mixed text", "a现在b", 40, 2, "> a现在b", 5},
+		{"combining mark", "e\u0301中", 40, 2, "> e\u0301中", 3},
+		{"wide emoji", "👩‍💻中", 40, 3, "> 👩‍💻中", 4},
+		{"scrolled wide text", "你现在好吗", 8, 5, "> 好吗", 6},
+		{"one column", "你", 1, 1, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newTestModel()
+			m.textInput.Placeholder = "Type a message..."
+			m.Update(tea.WindowSizeMsg{Width: tc.width, Height: 20})
+			m.textInput.SetValue(tc.input)
+			m.textInput.SetCursor(tc.pos)
+			view := m.View()
+			lines := strings.Split(plainView(view.Content), "\n")
+			inputRow := len(lines) - 1 - inputBottomMargin
+			if got := lines[inputRow]; got != tc.wantLine {
+				t.Fatalf("input line = %q, want %q", got, tc.wantLine)
+			}
+			if c := view.Cursor; c == nil || c.X != tc.wantX || c.Y != inputRow {
+				t.Fatalf("terminal cursor = %+v, want (%d, %d)", c, tc.wantX, inputRow)
+			}
+		})
+	}
+}
+
+func TestInputCursorTracksEditsAndResize(t *testing.T) {
+	m := newTestModel()
+	m.Update(tea.WindowSizeMsg{Width: 20, Height: 10})
+	m.Update(tea.PasteMsg{Content: "你现在"})
+	first := m.View()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+	moved := m.View()
+	if first.Content != moved.Content || first.Cursor.X != 8 || moved.Cursor.X != 6 {
+		t.Fatalf("moving within unchanged input: before %v, after %v", first.Cursor, moved.Cursor)
+	}
+	m.Update(tea.KeyPressMsg{Code: '好', Text: "好"})
+	if got := m.textInput.Value(); got != "你现好在" {
+		t.Fatalf("committed text = %q", got)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 7, Height: 2})
+	if c := m.View().Cursor; c == nil || c.X != 6 || c.Y != 1 {
+		t.Fatalf("cursor after resize = %+v", c)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	if m.View().Cursor != nil {
+		t.Fatal("chat cursor visible while scrolling transcript")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.View().Cursor == nil {
+		t.Fatal("chat cursor missing after restoring input focus")
 	}
 }
 
@@ -165,14 +228,14 @@ func TestViewCacheInvalidatesWhenTranscriptViewportChanges(t *testing.T) {
 	m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, "first response", time.Unix(1, 0))
 	m.refreshTranscriptViewport()
 
-	view := plainView(m.View())
+	view := plainView(m.View().Content)
 	if !strings.Contains(view, "first response") {
 		t.Fatalf("expected initial View to show first response; got:\n%s", view)
 	}
 
 	m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, "second response", time.Unix(2, 0))
 	m.refreshTranscriptViewport()
-	view = plainView(m.View())
+	view = plainView(m.View().Content)
 	if !strings.Contains(view, "second response") {
 		t.Fatalf("expected View cache to refresh after transcript viewport changed; got:\n%s", view)
 	}
@@ -202,12 +265,12 @@ func TestRefreshTranscriptViewportShrinksToContentHeight(t *testing.T) {
 
 	m.refreshTranscriptViewport()
 
-	if m.viewport.Height >= 12 {
-		t.Fatalf("expected short transcript to use less than max viewport height, got %d", m.viewport.Height)
+	if m.viewport.Height() >= 12 {
+		t.Fatalf("expected short transcript to use less than max viewport height, got %d", m.viewport.Height())
 	}
 	wantHeight := strings.Count(strings.TrimRight(m.transcriptViewportText, "\n"), "\n") + 1
-	if m.viewport.Height != wantHeight {
-		t.Fatalf("expected viewport height to match content height, got height=%d content=%q", m.viewport.Height, plainView(m.transcriptViewportText))
+	if m.viewport.Height() != wantHeight {
+		t.Fatalf("expected viewport height to match content height, got height=%d content=%q", m.viewport.Height(), plainView(m.transcriptViewportText))
 	}
 }
 
@@ -219,13 +282,13 @@ func TestRefreshTranscriptViewportPreservesScrollWhenAwayFromBottom(t *testing.T
 	}
 	m.refreshTranscriptViewport()
 	m.viewport.GotoTop()
-	before := m.viewport.YOffset
+	before := m.viewport.YOffset()
 
 	m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, "new output", time.Unix(20, 0))
 	m.refreshTranscriptViewport()
 
-	if m.viewport.YOffset != before {
-		t.Fatalf("viewport YOffset changed from %d to %d", before, m.viewport.YOffset)
+	if m.viewport.YOffset() != before {
+		t.Fatalf("viewport YOffset changed from %d to %d", before, m.viewport.YOffset())
 	}
 	if !m.hasNewTranscriptOutput {
 		t.Fatalf("expected new output indicator when user is away from bottom")
@@ -239,18 +302,18 @@ func TestViewportKeyRoutingDuringWaiting(t *testing.T) {
 		m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, fmt.Sprintf("line %02d", i), time.Unix(int64(i), 0))
 	}
 	m.refreshTranscriptViewport()
-	before := m.viewport.YOffset
+	before := m.viewport.YOffset()
 	if before == 0 {
 		t.Fatalf("expected viewport to have scrollback")
 	}
 
-	m.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
 
 	if m.focus != focusTranscript {
 		t.Fatalf("expected PageUp to focus transcript while waiting, got %v", m.focus)
 	}
-	if m.viewport.YOffset >= before {
-		t.Fatalf("expected PageUp to update viewport offset below %d, got %d", before, m.viewport.YOffset)
+	if m.viewport.YOffset() >= before {
+		t.Fatalf("expected PageUp to update viewport offset below %d, got %d", before, m.viewport.YOffset())
 	}
 }
 
@@ -261,22 +324,18 @@ func TestTranscriptViewportMouseWheelScrollsFromInputFocus(t *testing.T) {
 		m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, fmt.Sprintf("line %02d", i), time.Unix(int64(i), 0))
 	}
 	m.refreshTranscriptViewport()
-	before := m.viewport.YOffset
+	before := m.viewport.YOffset()
 	if before == 0 {
 		t.Fatalf("expected viewport to have scrollback")
 	}
 
-	m.Update(tea.MouseMsg{
-		Type:   tea.MouseWheelUp,
-		Button: tea.MouseButtonWheelUp,
-		Action: tea.MouseActionPress,
-	})
+	m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelUp})
 
 	if m.focus != focusInput {
 		t.Fatalf("expected mouse wheel to keep input focus, got %v", m.focus)
 	}
-	if m.viewport.YOffset >= before {
-		t.Fatalf("expected mouse wheel up to update viewport offset below %d, got %d", before, m.viewport.YOffset)
+	if m.viewport.YOffset() >= before {
+		t.Fatalf("expected mouse wheel up to update viewport offset below %d, got %d", before, m.viewport.YOffset())
 	}
 }
 
@@ -287,18 +346,18 @@ func TestTranscriptViewportArrowScrollsFromInputFocus(t *testing.T) {
 		m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, fmt.Sprintf("line %02d", i), time.Unix(int64(i), 0))
 	}
 	m.refreshTranscriptViewport()
-	before := m.viewport.YOffset
+	before := m.viewport.YOffset()
 	if before == 0 {
 		t.Fatalf("expected viewport to have scrollback")
 	}
 
-	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
 
 	if m.focus != focusInput {
 		t.Fatalf("expected arrow scroll to keep input focus, got %v", m.focus)
 	}
-	if m.viewport.YOffset >= before {
-		t.Fatalf("expected arrow up to update viewport offset below %d, got %d", before, m.viewport.YOffset)
+	if m.viewport.YOffset() >= before {
+		t.Fatalf("expected arrow up to update viewport offset below %d, got %d", before, m.viewport.YOffset())
 	}
 }
 
@@ -309,15 +368,15 @@ func TestTranscriptViewportArrowScrollsWhileWaiting(t *testing.T) {
 		m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, fmt.Sprintf("line %02d", i), time.Unix(int64(i), 0))
 	}
 	m.refreshTranscriptViewport()
-	before := m.viewport.YOffset
+	before := m.viewport.YOffset()
 	if before == 0 {
 		t.Fatalf("expected viewport to have scrollback")
 	}
 
-	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
 
-	if m.viewport.YOffset >= before {
-		t.Fatalf("expected arrow up while waiting to update viewport offset below %d, got %d", before, m.viewport.YOffset)
+	if m.viewport.YOffset() >= before {
+		t.Fatalf("expected arrow up while waiting to update viewport offset below %d, got %d", before, m.viewport.YOffset())
 	}
 }
 
@@ -328,21 +387,17 @@ func TestTranscriptViewportMouseWheelDownClearsNewOutputAtBottom(t *testing.T) {
 		m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, fmt.Sprintf("line %02d", i), time.Unix(int64(i), 0))
 	}
 	m.refreshTranscriptViewport()
-	bottom := m.viewport.YOffset
+	bottom := m.viewport.YOffset()
 	if bottom == 0 {
 		t.Fatalf("expected viewport to have scrollback")
 	}
-	m.viewport.YOffset = bottom - 1
+	m.viewport.SetYOffset(bottom - 1)
 	m.hasNewTranscriptOutput = true
 
-	m.Update(tea.MouseMsg{
-		Type:   tea.MouseWheelDown,
-		Button: tea.MouseButtonWheelDown,
-		Action: tea.MouseActionPress,
-	})
+	m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown})
 
 	if !m.viewport.AtBottom() {
-		t.Fatalf("expected mouse wheel down to reach bottom, offset=%d", m.viewport.YOffset)
+		t.Fatalf("expected mouse wheel down to reach bottom, offset=%d", m.viewport.YOffset())
 	}
 	if m.hasNewTranscriptOutput {
 		t.Fatalf("expected mouse wheel down at bottom to clear new-output marker")
@@ -356,20 +411,16 @@ func TestTranscriptViewportMouseWheelIgnoredWhenPanelOpen(t *testing.T) {
 		m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, fmt.Sprintf("line %02d", i), time.Unix(int64(i), 0))
 	}
 	m.refreshTranscriptViewport()
-	before := m.viewport.YOffset
+	before := m.viewport.YOffset()
 	if before == 0 {
 		t.Fatalf("expected viewport to have scrollback")
 	}
 	m.panel = &managementPanel{kind: appcore.UIRequestMCP}
 
-	m.Update(tea.MouseMsg{
-		Type:   tea.MouseWheelUp,
-		Button: tea.MouseButtonWheelUp,
-		Action: tea.MouseActionPress,
-	})
+	m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelUp})
 
-	if m.viewport.YOffset != before {
-		t.Fatalf("expected open panel to ignore transcript wheel scroll, offset changed from %d to %d", before, m.viewport.YOffset)
+	if m.viewport.YOffset() != before {
+		t.Fatalf("expected open panel to ignore transcript wheel scroll, offset changed from %d to %d", before, m.viewport.YOffset())
 	}
 	if m.focus != focusOverlay {
 		t.Fatalf("expected focus to stay on overlay, got %v", m.focus)
@@ -389,18 +440,18 @@ func TestTranscriptViewportNewOutputMarkerClearsAtBottom(t *testing.T) {
 	m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, "new output", time.Unix(20, 0))
 	m.refreshTranscriptViewport()
 
-	if out := plainView(m.View()); !strings.Contains(out, "new transcript output below") {
+	if out := plainView(m.View().Content); !strings.Contains(out, "new transcript output below") {
 		t.Fatalf("expected new transcript marker, got:\n%s", out)
 	}
 
 	for i := 0; i < 20 && !m.viewport.AtBottom(); i++ {
-		m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+		m.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
 	}
 
 	if !m.viewport.AtBottom() {
-		t.Fatalf("expected viewport to reach bottom, offset=%d", m.viewport.YOffset)
+		t.Fatalf("expected viewport to reach bottom, offset=%d", m.viewport.YOffset())
 	}
-	if out := plainView(m.View()); strings.Contains(out, "new transcript output below") {
+	if out := plainView(m.View().Content); strings.Contains(out, "new transcript output below") {
 		t.Fatalf("expected new transcript marker to clear at bottom, got:\n%s", out)
 	}
 }
@@ -419,7 +470,7 @@ func TestTranscriptViewportResizePreservesTailFollow(t *testing.T) {
 	m.resizeTranscriptViewport(40, 5)
 
 	if !m.viewport.AtBottom() {
-		t.Fatalf("expected resize to preserve bottom-follow, offset=%d", m.viewport.YOffset)
+		t.Fatalf("expected resize to preserve bottom-follow, offset=%d", m.viewport.YOffset())
 	}
 	if m.hasNewTranscriptOutput {
 		t.Fatal("resize should not mark existing transcript content as new output")
@@ -452,7 +503,7 @@ func TestTranscriptViewportWidthResizeReflowsWithoutNewOutput(t *testing.T) {
 		t.Fatalf("expected visible viewport to change after width resize; narrow:\n%s\nwide:\n%s", narrowView, wideView)
 	}
 	if !m.viewport.AtBottom() {
-		t.Fatalf("expected width resize to preserve bottom-follow, offset=%d", m.viewport.YOffset)
+		t.Fatalf("expected width resize to preserve bottom-follow, offset=%d", m.viewport.YOffset())
 	}
 	if !strings.Contains(wideView, "latest tail") {
 		t.Fatalf("expected latest line to remain visible after width resize, got:\n%s", wideView)
@@ -467,12 +518,12 @@ func TestTranscriptViewportViewDoesNotRefreshContent(t *testing.T) {
 	m.initTranscriptViewport(40, 5)
 	m.transcript.appendSystemBlock(m.nextBlockID("system"), systemLevelInfo, "unrefreshed", time.Unix(1, 0))
 
-	if out := plainView(m.View()); strings.Contains(out, "unrefreshed") {
+	if out := plainView(m.View().Content); strings.Contains(out, "unrefreshed") {
 		t.Fatalf("View should use existing viewport content instead of refreshing transcript, got:\n%s", out)
 	}
 
 	m.refreshTranscriptViewport()
-	if out := plainView(m.View()); !strings.Contains(out, "unrefreshed") {
+	if out := plainView(m.View().Content); !strings.Contains(out, "unrefreshed") {
 		t.Fatalf("explicit refresh should make transcript content visible, got:\n%s", out)
 	}
 }
@@ -481,7 +532,7 @@ func TestTranscriptViewportEscReturnsToInputFocus(t *testing.T) {
 	m := &interactiveModel{focus: focusTranscript}
 	m.initTranscriptViewport(40, 5)
 
-	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 
 	if m.focus != focusInput {
 		t.Fatalf("expected Esc to return to input focus, got %v", m.focus)
@@ -489,11 +540,11 @@ func TestTranscriptViewportEscReturnsToInputFocus(t *testing.T) {
 }
 
 func TestTranscriptViewportQuitKeysDuringWaiting(t *testing.T) {
-	for _, key := range []tea.KeyType{tea.KeyCtrlC, tea.KeyCtrlD} {
+	for _, key := range []tea.KeyPressMsg{{Code: 'c', Mod: tea.ModCtrl}, {Code: 'd', Mod: tea.ModCtrl}} {
 		t.Run(key.String(), func(t *testing.T) {
 			m := &interactiveModel{focus: focusTranscript, waiting: true, done: make(chan struct{})}
 
-			_, cmd := m.Update(tea.KeyMsg{Type: key})
+			_, cmd := m.Update(key)
 
 			if !m.quitting {
 				t.Fatalf("expected %s to quit while transcript-focused and waiting", key)
@@ -513,7 +564,7 @@ func TestManagementPanelKeysDuringWaiting(t *testing.T) {
 		t.Fatalf("expected multiple panel rows, got %d", got)
 	}
 
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 
 	if m.panel == nil {
 		t.Fatal("expected panel to stay open after Down")
@@ -522,7 +573,7 @@ func TestManagementPanelKeysDuringWaiting(t *testing.T) {
 		t.Fatalf("expected Down to move panel selection while waiting, got %d", m.panel.selected)
 	}
 
-	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 
 	if m.panel != nil {
 		t.Fatalf("expected Esc to close panel while waiting, got %+v", m.panel)
@@ -543,7 +594,7 @@ func TestManagementPanelEditEscKeepsOverlayFocus(t *testing.T) {
 		},
 	}
 
-	handled, cmd := m.handleManagementPanelKey(tea.KeyMsg{Type: tea.KeyEsc})
+	handled, cmd := m.handleManagementPanelKey(tea.KeyPressMsg{Code: tea.KeyEsc})
 
 	if !handled {
 		t.Fatal("expected edit Esc to be handled by panel")
@@ -877,7 +928,7 @@ func TestManagementPanelOpensFromUIRequest(t *testing.T) {
 	if m.panel == nil || m.panel.kind != appcore.UIRequestMCP {
 		t.Fatalf("expected MCP panel, got %+v", m.panel)
 	}
-	out := plainView(m.View())
+	out := plainView(m.View().Content)
 	if !strings.Contains(out, "MCP servers") {
 		t.Fatalf("expected MCP management panel, got:\n%s", out)
 	}
@@ -999,8 +1050,7 @@ func TestTranscriptFromSessionMessagesPreservesToolResultBeforeFinalText(t *test
 
 	assertInOrder(t, out,
 		"thinking · 1 lines summarized",
-		"read_file docs/TUI-GUIDE.md",
-		"Result: doc contents",
+		"Read TUI-GUIDE.md",
 		"final summary",
 	)
 }
@@ -1037,11 +1087,9 @@ func TestTranscriptFromSessionMessagesDoesNotMoveFinalTextBeforePriorTools(t *te
 
 	assertInOrder(t, out,
 		"先看目录",
-		"list_dir docs",
-		"Result: ARCHITECTURE.md",
+		"Listed docs",
 		"再读取关键文档",
-		"read_file docs/TUI-GUIDE.md",
-		"Result: guide body",
+		"Read TUI-GUIDE.md",
 		"最终总结",
 	)
 }
@@ -1147,7 +1195,7 @@ func TestResumeSelectedSessionThenNewPromptUsesUniqueBlockIDs(t *testing.T) {
 	if cmd := m.resumeSelectedSession(); cmd != nil {
 		t.Fatalf("resume returned print command")
 	}
-	m.beginPromptForTranscript("new prompt")
+	m.beginPromptForTranscript("new prompt", time.Now())
 
 	seen := map[string]bool{}
 	for _, block := range m.transcript.blocks {
@@ -1291,7 +1339,7 @@ func TestSlashCommandSuggestionArrowKeysMoveSelectionByRow(t *testing.T) {
 	m.dispatcher = newCompletionTestDispatcher()
 	m.textInput.SetValue("/skill:")
 
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 
 	if !m.acceptSlashCommandCompletion() {
 		t.Fatal("expected slash command completion to be accepted")
@@ -1307,7 +1355,7 @@ func TestSlashCommandSuggestionScrollsAfterSelectionLeavesWindow(t *testing.T) {
 	m.textInput.SetValue("/skill:")
 
 	for range 6 {
-		m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	}
 
 	out := plainView(m.renderSlashCommandSuggestions())
@@ -1335,9 +1383,9 @@ func TestSlashCommandCompletionAcceptsSelectedRow(t *testing.T) {
 	m.textInput.SetValue("/skill:")
 
 	for range 7 {
-		m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	}
-	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
 
 	out := plainView(m.renderSlashCommandSuggestions())
 	if !strings.Contains(out, "3-8 of 8") {
@@ -1464,7 +1512,7 @@ func TestHandleRuntimeEvent_ToolEndFallsBackToThinking(t *testing.T) {
 		t.Fatalf("expected status to fall back to %q after tool end, got %q", "thinking", m.status)
 	}
 
-	view := m.View()
+	view := m.View().Content
 	if strings.Contains(view, "running tools") {
 		t.Fatalf("expected status line not to show 'running tools' after tool ended; got:\n%s", view)
 	}
@@ -1543,7 +1591,7 @@ func TestRenderToolCallUsesStableMultilineArguments(t *testing.T) {
 	})
 
 	renderModelTranscriptInDetail(m)
-	view := plainView(m.View())
+	view := plainView(m.View().Content)
 	commandIdx := strings.Index(view, "command")
 	timeoutIdx := strings.Index(view, "timeout")
 	if commandIdx < 0 || timeoutIdx < 0 {
@@ -1625,29 +1673,29 @@ func TestHandleRuntimeEvent_ToolUpdateRendersRunningPreview(t *testing.T) {
 	})
 
 	renderModelTranscriptInDetail(m)
-	view := plainView(m.View())
+	view := plainView(m.View().Content)
 	if !strings.Contains(view, "partial output") {
 		t.Fatalf("expected running tool preview to include partial output, got:\n%s", view)
 	}
 }
 
 func renderModelTranscriptInDetail(m *interactiveModel) {
-	if m.viewport.Width <= 0 || m.viewport.Height <= 0 {
+	if m.viewport.Width() <= 0 || m.viewport.Height() <= 0 {
 		m.initTranscriptViewport(80, 10)
 	}
 	content := m.renderer.renderTranscript(m.transcript, renderContext{
-		width:    m.viewport.Width,
+		width:    m.viewport.Width(),
 		focus:    m.focus,
 		active:   m.active,
 		now:      time.Now(),
 		viewMode: transcriptViewDetail,
 	})
 	m.transcriptViewportText = content
-	m.viewport.Height = transcriptViewportHeightForContent(content, m.viewportMaxHeight)
+	m.viewport.SetHeight(transcriptViewportHeightForContent(content, m.viewportMaxHeight))
 	m.viewport.SetContent(content)
 	m.viewport.GotoBottom()
 	m.viewVersion++
-	m.cachedViewOutput = ""
+	m.cachedViewOutput = tea.View{}
 }
 
 func TestRunningToolDoesNotReuseGlobalSpinnerFrame(t *testing.T) {
@@ -1660,10 +1708,10 @@ func TestRunningToolDoesNotReuseGlobalSpinnerFrame(t *testing.T) {
 		Data:      runtime.ToolStartData{ToolCallID: "call_1", ToolName: "read_file"},
 	})
 
-	view := plainView(m.View())
+	view := plainView(m.View().Content)
 	toolLine := ""
 	for _, line := range strings.Split(view, "\n") {
-		if strings.Contains(line, "read_file") {
+		if strings.Contains(line, "● Reading") {
 			toolLine = line
 			break
 		}
@@ -1674,12 +1722,12 @@ func TestRunningToolDoesNotReuseGlobalSpinnerFrame(t *testing.T) {
 	if strings.Contains(toolLine, spinnerFrames[m.spinnerIdx]) {
 		t.Fatalf("expected running tool line not to reuse global spinner frame %q, got %q", spinnerFrames[m.spinnerIdx], toolLine)
 	}
-	if !strings.Contains(view, spinnerFrames[m.spinnerIdx]+" running tools") {
+	if !strings.Contains(view, spinnerFrames[m.spinnerIdx]+" Reading") {
 		t.Fatalf("expected bottom status to keep global spinner, got:\n%s", view)
 	}
 }
 
-func TestSpinnerTickRefreshesRunningToolElapsedInTranscript(t *testing.T) {
+func TestSpinnerTickLeavesScrolledTranscriptStill(t *testing.T) {
 	m := newTestModel()
 	m.initTranscriptViewport(80, 5)
 	start := time.Now().Add(-1500 * time.Millisecond)
@@ -1694,13 +1742,8 @@ func TestSpinnerTickRefreshesRunningToolElapsedInTranscript(t *testing.T) {
 		Data:      runtime.ToolStartData{ToolCallID: "call_1", ToolName: "shell"},
 	})
 
-	stale := m.renderer.renderTranscript(m.transcript, renderContext{width: 80, active: true, now: start.Add(100 * time.Millisecond)})
-	if !strings.Contains(plainView(stale), "running 100ms") {
-		t.Fatalf("test setup expected stale running duration, got:\n%s", plainView(stale))
-	}
-	m.transcriptViewportText = stale
-	m.viewport.SetContent(stale)
-	m.viewport.YOffset = 0
+	before := m.transcriptViewportText
+	m.viewport.SetYOffset(0)
 	m.hasNewTranscriptOutput = false
 	m.waiting = true
 
@@ -1709,11 +1752,75 @@ func TestSpinnerTickRefreshesRunningToolElapsedInTranscript(t *testing.T) {
 		t.Fatal("expected spinner to keep ticking while waiting")
 	}
 
-	out := plainView(m.transcriptViewportText)
-	if strings.Contains(out, "running 100ms") || !strings.Contains(out, "running 1.") {
-		t.Fatalf("expected spinner tick to refresh running tool elapsed time, got:\n%s", out)
+	if before != m.transcriptViewportText || m.viewport.YOffset() != 0 {
+		t.Fatal("animation changed the transcript or scroll position")
+	}
+	if status := plainView(m.statusLine(m.transcript.activeAssistant(), 83*time.Second, 80)); !strings.Contains(status, "Running · 1m23s") {
+		t.Fatal(status)
 	}
 	if m.hasNewTranscriptOutput {
 		t.Fatalf("timer-only refresh should not mark new transcript output")
+	}
+}
+
+func TestViewUsesAltScreenWithBottomMargin(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(m *interactiveModel)
+	}{
+		{name: "short transcript", setup: func(m *interactiveModel) {}},
+		{name: "full transcript", setup: func(m *interactiveModel) {
+			m.transcript.appendUserBlock("u1", strings.Repeat("line\n", 60), time.Now())
+			m.refreshTranscriptViewport()
+		}},
+		{name: "full transcript with new output hint and suggestions", setup: func(m *interactiveModel) {
+			m.transcript.appendUserBlock("u1", strings.Repeat("line\n", 60), time.Now())
+			m.refreshTranscriptViewport()
+			m.hasNewTranscriptOutput = true
+			m.textInput.SetValue("/")
+			m.viewVersion++
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newTestModel()
+			m.textInput.Placeholder = "Type a message..."
+			m.Update(tea.WindowSizeMsg{Width: 60, Height: 20})
+			tc.setup(m)
+			view := m.View()
+			if !view.AltScreen {
+				t.Fatal("interactive view should render on the alt screen")
+			}
+			lines := strings.Split(plainView(view.Content), "\n")
+			if len(lines) > 20 {
+				t.Fatalf("view has %d rows, want at most terminal height 20", len(lines))
+			}
+			for _, line := range lines[len(lines)-inputBottomMargin:] {
+				if strings.TrimSpace(line) != "" {
+					t.Fatalf("bottom margin row = %q, want blank", line)
+				}
+			}
+			inputRow := len(lines) - 1 - inputBottomMargin
+			if !strings.HasPrefix(lines[inputRow], "> ") {
+				t.Fatalf("input row = %q, want prompt above bottom margin", lines[inputRow])
+			}
+			if c := view.Cursor; c == nil || c.Y != inputRow {
+				t.Fatalf("cursor = %+v, want row %d", c, inputRow)
+			}
+		})
+	}
+}
+
+func TestTranscriptViewportStartsWithBanner(t *testing.T) {
+	m := newTestModel()
+	m.banner = "BANNER\n\n Interactive mode\n\n"
+	m.Update(tea.WindowSizeMsg{Width: 40, Height: 20})
+	if got := m.renderTranscriptViewportContentForWidth(40); got != "BANNER\n\n Interactive mode" {
+		t.Fatalf("empty transcript content = %q", got)
+	}
+	m.transcript.appendUserBlock("u1", "hi", time.Now())
+	got := m.renderTranscriptViewportContentForWidth(40)
+	if !strings.HasPrefix(got, m.banner) || !strings.Contains(got, "hi") {
+		t.Fatalf("transcript content = %q, want banner followed by user input", got)
 	}
 }

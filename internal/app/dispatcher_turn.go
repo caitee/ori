@@ -75,7 +75,7 @@ func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.O
 	})
 	defer unsubFanout()
 
-	prompts := []runtime.AgentMessage{userPrompt(inbound.Content)}
+	prompts := []runtime.AgentMessage{userPrompt(inbound)}
 	d.mu.Lock()
 	run.agent = a
 	for _, m := range run.pending {
@@ -118,7 +118,7 @@ func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.O
 	if finalText == "" && finalReasoning == "" {
 		return nil, nil
 	}
-	metadata := map[string]any{bus.OutboundMetadataAgentEventFinal: true}
+	metadata := map[string]any{bus.OutboundMetadataAgentEventFinal: true, bus.OutboundMetadataPromptTime: inbound.Timestamp}
 	if stopReason != "" {
 		metadata["stop_reason"] = string(stopReason)
 	}
@@ -136,8 +136,12 @@ func (d *Dispatcher) runTurn(run *activeRun, inbound bus.InboundMessage) (*bus.O
 	}, nil
 }
 
-func userPrompt(text string) runtime.AgentMessage {
-	return runtime.WrapLLM(llm.UserMessage{Content: session.Text(text), Timestamp: time.Now()})
+func userPrompt(inbound bus.InboundMessage) runtime.AgentMessage {
+	ts := inbound.Timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	return runtime.WrapLLM(llm.UserMessage{Content: session.Text(inbound.Content), Timestamp: ts})
 }
 
 func (d *Dispatcher) toolsForTurn(userText string) []tool.AgentTool {

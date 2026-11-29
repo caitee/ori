@@ -17,6 +17,7 @@ type ToolCall struct {
 
 // Message represents a session message
 type Message struct {
+	CompletedAt      time.Time       `json:"completed_at,omitzero"`
 	Timestamp        time.Time       `json:"timestamp,omitzero"`
 	ResponseID       string          `json:"response_id,omitempty"`
 	ProviderState    json.RawMessage `json:"provider_state,omitempty"`

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ori/internal/config"
+	"ori/internal/llm"
 	"ori/internal/session"
 	"ori/internal/skills"
 	"ori/internal/tool"
@@ -106,12 +107,15 @@ type SessionToolCallView struct {
 
 // SessionMessageView is a TUI-friendly persisted transcript message.
 type SessionMessageView struct {
-	Role       string
-	Content    string
-	Reasoning  string
-	Name       string
-	ToolCallID string
-	ToolCalls  []SessionToolCallView
+	Timestamp, CompletedAt time.Time
+	StopReason             llm.StopReason
+	IsError                bool
+	Role                   string
+	Content                string
+	Reasoning              string
+	Name                   string
+	ToolCallID             string
+	ToolCalls              []SessionToolCallView
 }
 
 // NewManagementService creates a management service with default user paths.
@@ -189,6 +193,7 @@ func sessionMessageViews(messages []session.Message) []SessionMessageView {
 	for _, msg := range messages {
 		content, reasoning := assistantDisplayContent(msg.Content)
 		view := SessionMessageView{
+			Timestamp: msg.Timestamp, CompletedAt: msg.CompletedAt, StopReason: llm.StopReason(msg.StopReason), IsError: msg.IsError,
 			Role:       msg.Role,
 			Content:    content,
 			Reasoning:  reasoning,

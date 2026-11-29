@@ -6,12 +6,12 @@ import (
 	"log"
 	"log/slog"
 	"os"
-	"reflect"
+
 	"strings"
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 // TestGenerateSessionKey verifies that generateSessionKey produces unique
@@ -75,15 +75,8 @@ func TestResolveSessionKey(t *testing.T) {
 }
 
 func TestInteractiveProgramOptionsDoNotEnableMouseReporting(t *testing.T) {
-	mouseCellMotion := teaStartupOptionsForTest(t, tea.WithMouseCellMotion())
-	mouseAllMotion := teaStartupOptionsForTest(t, tea.WithMouseAllMotion())
-	got := teaStartupOptionsForTest(t, interactiveProgramOptions()...)
-
-	if got&mouseCellMotion != 0 {
-		t.Fatal("interactive mode should not enable mouse cell-motion reporting; it prevents native terminal text selection")
-	}
-	if got&mouseAllMotion != 0 {
-		t.Fatal("interactive mode should not enable mouse all-motion reporting; it prevents native terminal text selection")
+	if got := newTestModel().View().MouseMode; got != tea.MouseModeNone {
+		t.Fatalf("interactive mode should preserve native terminal text selection, mouse mode = %v", got)
 	}
 }
 
@@ -115,15 +108,4 @@ func TestConfigureInteractiveLoggingSuppressesDefaultLogs(t *testing.T) {
 	if base.String() != "" {
 		t.Fatalf("interactive logging should suppress default log output, got %q", base.String())
 	}
-}
-
-func teaStartupOptionsForTest(t *testing.T, opts ...tea.ProgramOption) int64 {
-	t.Helper()
-
-	p := tea.NewProgram(nil, opts...)
-	startupOptions := reflect.ValueOf(p).Elem().FieldByName("startupOptions")
-	if !startupOptions.IsValid() {
-		t.Fatal("bubbletea Program no longer exposes startupOptions; update this regression test")
-	}
-	return startupOptions.Int()
 }

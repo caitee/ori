@@ -300,7 +300,7 @@ var (
 			Italic(true)
 )
 
-var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+var spinnerFrames = []string{"·", "∙", "•", "∙"}
 
 // getTerminalWidth returns the actual terminal width, or a reasonable default.
 func getTerminalWidth() int {

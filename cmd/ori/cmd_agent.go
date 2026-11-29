@@ -14,7 +14,7 @@ import (
 	"ori/internal/bus"
 	"ori/internal/config"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
 )
@@ -138,10 +138,7 @@ func runAgentInteractive(ctx context.Context, app *appcore.App, cfg *config.Conf
 	restoreLogs := configureInteractiveLogging(agentLogsFlag)
 	defer restoreLogs()
 
-	banner := renderBanner(cfg, sessionKey)
-	fmt.Print(banner)
-
-	model := newInteractiveModel(app.Dispatcher, app.Bus, sessionKey, chatID, banner)
+	model := newInteractiveModel(app.Dispatcher, app.Bus, sessionKey, chatID, renderBanner(cfg, sessionKey))
 	p := tea.NewProgram(model, interactiveProgramOptions()...)
 	model.SetProgram(p)
 	if _, err := p.Run(); err != nil {

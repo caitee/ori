@@ -109,7 +109,7 @@ func TestTranscriptRendererToolLinesFitNarrowWidth(t *testing.T) {
 	}
 }
 
-func TestTranscriptRendererNormalToolShowsCompactResultPreview(t *testing.T) {
+func TestTranscriptRendererNormalListHidesOutput(t *testing.T) {
 	now := time.Unix(122, 0)
 	var tr transcript
 	asst := tr.appendAssistantBlock("asst-1", now)
@@ -121,17 +121,12 @@ func TestTranscriptRendererNormalToolShowsCompactResultPreview(t *testing.T) {
 		now:      now.Add(3 * time.Millisecond),
 		viewMode: transcriptViewNormal,
 	}))
-	for _, want := range []string{"✓ list_dir .", "3ms", "10 chars"} {
+	for _, want := range []string{"✓ Listed ."} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected normal tool summary to contain %q, got:\n%s", want, out)
 		}
 	}
-	for _, want := range []string{"Result", "alpha"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("expected normal tool summary to include compact result preview %q, got:\n%s", want, out)
-		}
-	}
-	for _, hidden := range []string{"│ path", "beta"} {
+	for _, hidden := range []string{"│ path", "Result", "alpha", "beta", "3ms", "chars"} {
 		if strings.Contains(out, hidden) {
 			t.Fatalf("normal tool summary should hide %q, got:\n%s", hidden, out)
 		}
@@ -169,7 +164,7 @@ func TestTranscriptRendererNormalToolErrorShowsOnePreviewLine(t *testing.T) {
 		now:      now.Add(time.Millisecond),
 		viewMode: transcriptViewNormal,
 	}))
-	for _, want := range []string{"✗ read_file /tmp/missing", "Error", "first error line"} {
+	for _, want := range []string{"✗ Read missing", "Error", "first error line"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected normal error summary to contain %q, got:\n%s", want, out)
 		}
@@ -186,7 +181,7 @@ func TestTranscriptRendererNormalToolErrorShowsOnePreviewLine(t *testing.T) {
 	}
 }
 
-func TestTranscriptRendererNormalRunningToolShowsPartialSize(t *testing.T) {
+func TestTranscriptRendererNormalRunningToolShowsCommand(t *testing.T) {
 	now := time.Unix(125, 0)
 	var tr transcript
 	asst := tr.appendAssistantBlock("asst-1", now)
@@ -198,12 +193,12 @@ func TestTranscriptRendererNormalRunningToolShowsPartialSize(t *testing.T) {
 		now:      now.Add(1200 * time.Millisecond),
 		viewMode: transcriptViewNormal,
 	}))
-	for _, want := range []string{"● shell", "running", "1.2s", "14 chars"} {
+	for _, want := range []string{"● Running printf hi"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected normal running summary to contain %q, got:\n%s", want, out)
 		}
 	}
-	for _, hidden := range []string{"Preview", "partial output"} {
+	for _, hidden := range []string{"Preview", "partial output", "chars"} {
 		if strings.Contains(out, hidden) {
 			t.Fatalf("normal running summary should hide %q, got:\n%s", hidden, out)
 		}
@@ -476,18 +471,16 @@ func TestTranscriptRendererNormalPreservesReasoningBoundariesAcrossToolSegments(
 			t.Fatalf("normal mode should hide reasoning body %q, got:\n%s", hidden, out)
 		}
 	}
-	for _, visible := range []string{"list_dir docs", "ARCHITECTURE.md", "read_file docs/TUI-GUIDE.md", "guide", "docs summary"} {
+	for _, visible := range []string{"Listed docs", "Read TUI-GUIDE.md", "docs summary"} {
 		if !strings.Contains(out, visible) {
 			t.Fatalf("normal mode should keep non-reasoning segment %q, got:\n%s", visible, out)
 		}
 	}
 	assertInOrder(t, out,
 		"thinking · 2 lines summarized",
-		"list_dir docs",
-		"Result: ARCHITECTURE.md",
+		"Listed docs",
 		"thinking · 1 lines summarized",
-		"read_file docs/TUI-GUIDE.md",
-		"Result: guide",
+		"Read TUI-GUIDE.md",
 		"thinking · 1 lines summarized",
 		"docs summary",
 	)
@@ -565,7 +558,7 @@ func TestTranscriptRendererTerminalActiveAssistantUsesCompletedReasoning(t *test
 	}
 }
 
-func TestTranscriptRendererFinalConflictUsesFinalTextOnce(t *testing.T) {
+func TestTranscriptRendererFinalTextReplacesAnswerAndKeepsIntent(t *testing.T) {
 	now := time.Unix(104, 0)
 	var tr transcript
 	asst := tr.appendAssistantBlock("asst-1", now)
@@ -579,8 +572,11 @@ func TestTranscriptRendererFinalConflictUsesFinalTextOnce(t *testing.T) {
 		now:      now,
 		viewMode: transcriptViewDetail,
 	}))
-	if strings.Contains(out, "draft") || strings.Contains(out, "old") {
-		t.Fatalf("expected stale conflict text to stay hidden, got:\n%s", out)
+	if !strings.Contains(out, "draft") {
+		t.Fatalf("expected text before the tool call to stay visible, got:\n%s", out)
+	}
+	if strings.Contains(out, "old") || strings.Contains(out, "conflict") {
+		t.Fatalf("expected stale answer and conflict notice to stay hidden, got:\n%s", out)
 	}
 	if count := strings.Count(out, "final"); count != 1 {
 		t.Fatalf("expected final text once, got %d occurrences in:\n%s", count, out)

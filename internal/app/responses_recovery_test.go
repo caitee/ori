@@ -103,8 +103,8 @@ func TestRecoverInterruptedResponsesSession(t *testing.T) {
 				t.Fatalf("first response: %+v", last)
 			}
 			persister := newTranscriptPersister(sess.Key, store)
-			persister.appendAssistant(*last.Message)
-			persister.appendToolResult(llm.ToolResultMessage{ToolCallID: "a", ToolName: "action", Content: []llm.Content{llm.TextContent{Text: "already done"}}})
+			persister.append(session.FromAssistant(*last.Message))
+			persister.append(session.FromToolResult(llm.ToolResultMessage{ToolCallID: "a", ToolName: "action", Content: []llm.Content{llm.TextContent{Text: "already done"}}}))
 			// Prior session writers omitted {}. Exercise that representation too.
 			paths, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
 			if err != nil || len(paths) != 1 {
@@ -224,7 +224,7 @@ func TestAssistantContentStorageRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			newTranscriptPersister(sess.Key, store).appendAssistant(llm.AssistantMessage{Content: tc.parts, ProviderState: tc.state})
+			newTranscriptPersister(sess.Key, store).append(session.FromAssistant(llm.AssistantMessage{Content: tc.parts, ProviderState: tc.state}))
 			reopened, err := session.NewFileSessionStore(dir)
 			if err != nil {
 				t.Fatal(err)
